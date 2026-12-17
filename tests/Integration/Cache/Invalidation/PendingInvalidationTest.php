@@ -612,7 +612,8 @@ final class PendingInvalidationTest extends TestCase
             $username = null;
             $password = null;
         } else {
-            $dsn = "{$driver}:host={$config['host']};port={$config['port']};dbname={$config['database']}";
+            $pdoDriver = $driver === 'mariadb' ? 'mysql' : $driver;
+            $dsn = "{$pdoDriver}:host={$config['host']};port={$config['port']};dbname={$config['database']}";
             $username = $config['username'] ?? 'root';
             $password = $config['password'] ?? '';
         }

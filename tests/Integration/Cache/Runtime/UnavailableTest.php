@@ -25,7 +25,7 @@ final class UnavailableTest extends TestCase
             "insert into posts
                 (id, title, views, published, author_id, created_at, updated_at)
              values
-                (1, 'Live database', 0, 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                (1, 'Live database', 0, true, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
         );
         $this->useMissingRedisConnection();
 
