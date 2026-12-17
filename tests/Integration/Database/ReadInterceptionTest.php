@@ -153,6 +153,50 @@ final class ReadInterceptionTest extends TestCase
         }
     }
 
+    public function test_explicit_read_alias_neither_populates_nor_reads_primary_cache(): void
+    {
+        $connection = DB::connection();
+        if ($connection->getDriverName() !== 'sqlite') {
+            $this->markTestSkipped('This test uses a separate in-memory SQLite replica.');
+        }
+
+        $replica = new \PDO('sqlite::memory:');
+        $replica->exec('create table posts (id integer primary key, title text not null, deleted_at text null)');
+        $replica->prepare('insert into posts (id, title) values (?, ?)')->execute([$this->postId, 'Replica']);
+
+        DB::extend('testing', static fn() => (clone $connection)->setReadPdo($replica));
+        try {
+            $read = fn() => Post::on('testing::read')->findOrFail($this->postId);
+            $primary = fn() => Post::query()->findOrFail($this->postId);
+
+            $this->assertSame('Replica', $read()->title);
+            $this->assertSame([], $this->cacheKeysMatching(':r:g'));
+            $this->assertSame('Cached', $primary()->title);
+            $this->assertWarmCacheHit($primary);
+            $this->assertSame('Replica', $read()->title);
+        } finally {
+            DB::purge('testing::read');
+            DB::forgetExtension('testing');
+        }
+    }
+
+    public function test_sparse_column_selection_uses_native_projection(): void
+    {
+        $columns = [1 => 'title'];
+        $result = Post::query()->whereKey($this->postId)->get($columns)->firstOrFail();
+
+        $this->assertSame(['title' => 'Cached'], $result->getAttributes());
+        $this->assertSame([], $this->cacheKeysMatching(':r:g'));
+    }
+
+    public function test_sparse_wildcard_selection_reuses_the_canonical_row(): void
+    {
+        $query = fn() => Post::query()->whereKey($this->postId)->firstOrFail([1 => '*']);
+
+        $this->assertSame('Cached', $query()->title);
+        $this->assertWarmCacheHit($query);
+    }
+
     public function test_exists_cannot_poison_the_canonical_primary_key_row(): void
     {
         $query = fn() => Post::query()->toBase()->where('id', $this->postId);

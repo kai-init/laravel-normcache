@@ -25,6 +25,14 @@ final class TableIdentityResolver
         $this->mysqlCaseModes = new \WeakMap;
     }
 
+    /** @param array<string, mixed> $config */
+    public function sourceScope(array $config): ?string
+    {
+        $scope = $config['normcache_scope'] ?? $config['name'] ?? null;
+
+        return is_string($scope) && $scope !== '' ? $scope : null;
+    }
+
     public function resolve(Connection $connection, mixed $from): ?TableIdentity
     {
         if (!is_string($from)) {
@@ -32,9 +40,9 @@ final class TableIdentityResolver
         }
 
         $config = $connection->getConfig();
-        $sourceScope = $config['normcache_scope'] ?? $config['name'] ?? null;
+        $sourceScope = $this->sourceScope($config);
 
-        if (!is_string($sourceScope) || $sourceScope === '') {
+        if ($sourceScope === null) {
             return null;
         }
 

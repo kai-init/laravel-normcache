@@ -260,10 +260,15 @@ final class Invalidator
             return true;
         }
 
-        $name = $connection->getName();
-        foreach ($this->pending->connections as $origin) {
-            if ($origin !== $connection && $origin->getName() === $name) {
-                // Recover a finished sibling before reading shared cached rows, without blocking on an active one.
+        $scope = $this->tables->sourceScope($connection->getConfig());
+        foreach ($this->pending->connections as $id => $origin) {
+            if ($origin === $connection) {
+                continue;
+            }
+
+            if (isset($this->pending->global[$id])
+                || ($scope !== null && $this->tables->sourceScope($origin->getConfig()) === $scope)) {
+                // A sibling may have committed without emitting its commit event.
                 $this->reconcileOrphaned($origin);
             }
         }

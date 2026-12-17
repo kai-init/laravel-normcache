@@ -277,9 +277,26 @@ final class PendingInvalidationTest extends TestCase
         }
     }
 
-    public function test_same_name_reader_recovers_a_writer_commit_that_threw(): void
+    public static function orphanedWriterConnections(): array
     {
-        $writer = DB::connection('testing::write');
+        return [
+            'same name' => ['testing::write', false],
+            'shared scope' => ['ack-writer', false],
+            'global invalidation across scopes' => ['ack-writer', true],
+        ];
+    }
+
+    #[DataProvider('orphanedWriterConnections')]
+    public function test_reader_recovers_a_writer_commit_that_threw(string $writerName, bool $global): void
+    {
+        if ($writerName !== 'testing::write') {
+            config()->set("database.connections.{$writerName}", array_replace(
+                config('database.connections.testing'),
+                ['normcache_scope' => $global ? 'other-scope' : 'testing'],
+            ));
+        }
+
+        $writer = DB::connection($writerName);
         $original = $writer->getPdo();
         $pdo = $this->createThrowingCommitPdo();
         $writer->setPdo($pdo);
@@ -288,8 +305,15 @@ final class PendingInvalidationTest extends TestCase
         try {
             $this->assertSame('Before', Author::query()->findOrFail(1)->name);
             $writer->beginTransaction();
-            $writer->table('authors')->where('id', 1)->update(['name' => 'Committed before exception']);
-            $this->assertTrue(NormCache::invalidateRows(Author::class, [1], 'testing::write'));
+            if ($global) {
+                Author::on($writerName)->toBase()
+                    ->fromRaw('authors /* opaque write target */')
+                    ->where('id', 1)
+                    ->update(['name' => 'Committed before exception']);
+            } else {
+                $writer->table('authors')->where('id', 1)->update(['name' => 'Committed before exception']);
+                $this->assertTrue(NormCache::invalidateRows(Author::class, [1], $writerName));
+            }
 
             $this->assertWarmFind(1, 'Before');
             $this->assertTrue($invalidator->hasPending($writer));
@@ -311,7 +335,7 @@ final class PendingInvalidationTest extends TestCase
                 $writer->rollBack();
             }
             $writer->setPdo($original);
-            DB::purge('testing::write');
+            DB::purge($writerName);
         }
     }
 

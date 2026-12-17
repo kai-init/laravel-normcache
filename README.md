@@ -22,7 +22,9 @@ Requires PHP 8.2+, Laravel 12 or 13, and Redis 6.0+.
 composer require kai-init/laravel-normcache
 ```
 
-Add `Cacheable` to each model you want to cache.
+Upgrading from 3.x? See [Upgrading from 3.x](CHANGELOG.md#upgrading-from-3x) before deploying.
+
+Add `Cacheable` to each model you want to cache:
 
 ```php
 use Illuminate\Database\Eloquent\Model;
@@ -36,7 +38,7 @@ class Post extends Model
 
 ## Usage
 
-Use Eloquent as usual. Override the query lifetime in seconds, group results by tag, or bypass caching when needed.
+Use Eloquent as usual. Set a TTL (seconds), group queries by tag, or bypass the cache when needed:
 
 ```php
 use NormCache\Facades\NormCache;
@@ -51,50 +53,50 @@ NormCache::flushTag('homepage');
 NormCache::withoutCache(fn () => Post::with('comments')->get());
 ```
 
-The callback bypasses caching for eager loads too. Writes still invalidate cached data.
+`NormCache::withoutCache()` also bypasses caching for eager loads. Writes still invalidate cached data.
 
 ## Invalidation
 
-**Invalidate every table changed by direct writes**, including `DB::table()`, raw SQL, imports, and models without `Cacheable`. Include changes from **cascades and triggers**, even when Eloquent initiated the write. Flushing a tag leaves shared rows cached.
+**Invalidate tables changed outside `Cacheable` models**, including `DB::table()`, raw SQL, imports, non-`Cacheable` models, cascades, and triggers. Flushing a tag leaves shared rows cached.
 
-Call the appropriate method after commit. Inside a Laravel transaction, NormCache queues row and table invalidations until the outer transaction commits.
+Call these after commit, or inside a Laravel transaction where NormCache queues them until the outer commit (on connections without an event dispatcher, in-transaction calls return `false` — call them after commit instead).
 
 ```php
-NormCache::invalidateRows(Post::class, [42, 91]);      // All changed integer IDs are known
-NormCache::invalidate(Post::class);                    // IDs are unknown or use string keys
-NormCache::invalidate([Post::class, Comment::class]);  // Multiple tables changed
-NormCache::flushAll();                                 // Affected tables are unknown
+NormCache::invalidateRows(Post::class, [42, 91]);      // Known integer IDs
+NormCache::invalidate(Post::class);                    // Unknown IDs or string keys
+NormCache::invalidate([Post::class, Comment::class]);  // Multiple tables
+NormCache::flushAll();                                 // Unknown tables
 ```
 
 If a primary key changes, include both the old and new IDs.
 
 ## Configuration
 
-NormCache uses Laravel's `cache` Redis connection by default. See [all settings](config/normcache.php) or publish them with `php artisan vendor:publish --tag=normcache-config`.
+NormCache uses Laravel's `cache` Redis connection by default. See [config/normcache.php](config/normcache.php) or publish it with `php artisan vendor:publish --tag=normcache-config`.
 
-For a Debugbar panel with timings and cache activity, run `composer require --dev fruitcake/laravel-debugbar` and set `NORMCACHE_DEBUGBAR=true`.
+For a local Debugbar panel with timings and cache activity, run `composer require --dev fruitcake/laravel-debugbar` and set `NORMCACHE_DEBUGBAR=true`.
 
 <details>
 <summary><strong>Which queries are cached?</strong></summary>
 
-NormCache caches full rows from a single table and simple `count()`, `sum()` and `avg()` results. Models sharing a table must use the same single-column primary key and key type.
+NormCache caches full rows from a single table and simple `count()`, `sum()`, and `avg()` queries. Models sharing a table must use the same single-column primary key and key type.
 
-**NormCache automatically bypasses the cache** for partial column selections, joins, subqueries, grouped aggregates and raw filters or ordering. Reads inside Laravel transactions, locking reads and `useWritePdo()` also bypass the cache.
+**Automatically bypassed:** partial column selects, joins, subqueries, grouped aggregates, raw predicates/ordering, reads inside Laravel transactions, locking reads, `useWritePdo()`, and explicit replica connections (such as `mysql::read`).
 
-**Use `NormCache::withoutCache()`** for database views, direct PDO transactions and queries whose results depend on time, randomness, session state or database permissions, including row-level security.
+**Use `NormCache::withoutCache()` for:** database views, direct PDO transactions, and queries depending on time, randomness, session state, or row-level security.
 
 </details>
 
 <details>
 <summary><strong>Production setup and recovery</strong></summary>
 
-- **Database connections.** NormCache uses the connection name by default. If multiple connections access the same database, give them the same `normcache_scope`. Unnamed connections also need this setting.
-- **Schemas.** On PostgreSQL, use `schema.table` when the search path includes multiple schemas or `$user`. On SQL Server, set `schema` if the default differs from `dbo`.
-- **SQLite.** Use `schema.table` for attached databases to avoid ambiguity. NormCache checks the live connection for unqualified tables and bypasses caching for temporary or in-memory tables.
-- **Long-running workers.** Other active workers can take up to `epoch_refresh_seconds` (5 seconds by default) to observe a global flush or a cache switch. Setting this to `0` disables periodic refresh within the current scope. Table and row invalidations take effect independently of this interval.
-- **Redis.** Set a memory limit and use a `volatile-*` eviction policy to protect version counters. Set `NORMCACHE_SERIALIZER=php` if only some servers have `igbinary`.
-- **Outages.** Reads fall back to SQL when Redis is unreachable. If a writer loses access, other servers may serve stale data. After recovery, run `php artisan normcache:flush`. If an invalidation failure disabled caching, run `php artisan normcache:enable` instead.
-- **Schema changes.** Laravel migrations flush the cache automatically. After manual schema changes, flush the cache and restart long-running workers.
+- **Connections:** Keyed by connection name by default. Set the same `normcache_scope` for connections to the same physical database, distinct scopes for separate servers sharing names, and an explicit scope for unnamed connections.
+- **Schemas:** On PostgreSQL, qualify `schema.table` if `search_path` has multiple schemas or `$user`. On SQL Server, set `schema` if not `dbo`.
+- **SQLite:** Qualify `schema.table` for attached databases. Temporary and in-memory tables bypass caching automatically.
+- **Long-running workers:** Active workers observe global flushes and runtime switches within `epoch_refresh_seconds` (default `5`; `0` disables periodic refresh). Table and row invalidations take effect immediately.
+- **Redis:** Set `maxmemory` with a `volatile-*` eviction policy to protect version counters. Set `NORMCACHE_SERIALIZER=php` if only some servers have `igbinary`.
+- **Outages:** Reads fall back to SQL when Redis is down. After recovery, run `php artisan normcache:flush` — or `php artisan normcache:enable` if an invalidation failure disabled caching.
+- **Schema changes:** Completed Laravel migrations flush the cache automatically. After manual schema changes, partial migrations, or schema-only restores, run `php artisan normcache:flush` and restart workers before resuming traffic.
 
 </details>
 

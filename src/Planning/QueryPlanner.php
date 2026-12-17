@@ -200,15 +200,18 @@ final class QueryPlanner
 
     private function isWildcard(QueryBuilder $query, TableIdentity $root): bool
     {
-        if ($query->columns === null || $query->columns === ['*']) {
+        if ($query->columns === null) {
             return true;
         }
 
-        if (count($query->columns) !== 1 || !is_string($query->columns[0])) {
+        if (count($query->columns) !== 1) {
             return false;
         }
 
-        return trim($query->columns[0]) === ($root->alias ?? $root->table) . '.*';
+        $column = $query->columns[array_key_first($query->columns)];
+
+        return is_string($column)
+            && ($column === '*' || trim($column) === ($root->alias ?? $root->table) . '.*');
     }
 
     /** @return array{0: array<string, mixed>, 1: ?string}|null */

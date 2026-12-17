@@ -295,6 +295,11 @@ final class QueryBuilder extends Builder
             return 'write_pdo';
         }
 
+        // An explicit read alias also uses the replica for its write PDO.
+        if (str_ends_with($connection->getNameWithReadWriteType() ?? '', '::read')) {
+            return 'read_replica_connection';
+        }
+
         return $this->fetchUsing !== [] || $this->hasCustomDefaultFetchMode() ? 'custom_fetch_mode' : null;
     }
 
