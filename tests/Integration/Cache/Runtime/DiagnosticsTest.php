@@ -9,10 +9,12 @@ use NormCache\Events\QueryBypassed;
 use NormCache\Events\QueryCacheHit;
 use NormCache\Events\QueryCacheMiss;
 use NormCache\Events\QueryCacheRepaired;
+use NormCache\Facades\NormCache;
 use NormCache\Support\QueryObserver;
 use NormCache\Tests\Fixtures\Models\Author;
 use NormCache\Tests\Fixtures\Models\RawPost;
 use NormCache\Tests\TestCase;
+use NormCache\Values\CacheConfig;
 
 final class DiagnosticsTest extends TestCase
 {
@@ -123,6 +125,31 @@ final class DiagnosticsTest extends TestCase
             QueryBypassed::class,
             fn(QueryBypassed $event): bool => $event->reason === 'explicit_without_cache',
         );
+    }
+
+    public function test_exists_stays_silent_when_cache_is_disabled_or_inside_without_cache_scope(): void
+    {
+        Event::fake([QueryBypassed::class]);
+
+        $this->assertTrue(NormCache::withoutCache(
+            fn(): bool => RawPost::query()->toBase()->where('id', $this->postId)->exists(),
+        ));
+        Event::assertNotDispatched(QueryBypassed::class);
+
+        $original = $this->app->make(CacheConfig::class);
+        $this->app->instance(CacheConfig::class, CacheConfig::fromArray([
+            ...config('normcache'),
+            'enabled' => false,
+        ]));
+        $this->app->forgetScopedInstances();
+        try {
+            $this->assertTrue(RawPost::query()->toBase()->where('id', $this->postId)->exists());
+        } finally {
+            $this->app->instance(CacheConfig::class, $original);
+            $this->app->forgetScopedInstances();
+        }
+
+        Event::assertNotDispatched(QueryBypassed::class);
     }
 
     public function test_builder_bypasses_start_their_own_observation(): void

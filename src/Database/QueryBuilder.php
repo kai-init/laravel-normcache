@@ -4,6 +4,7 @@ namespace NormCache\Database;
 
 use Illuminate\Database\Connection;
 use Illuminate\Database\Query\Builder;
+use NormCache\Cache\CacheRuntime;
 use NormCache\Cache\Engine;
 use NormCache\Enums\MutationType;
 use NormCache\Invalidator;
@@ -156,9 +157,11 @@ final class QueryBuilder extends Builder
     public function exists()
     {
         $this->applyBeforeQueryCallbacks();
-        $reason = $this->bypassReason() ?? 'unsupported_query_shape';
-        $statement = new QueryStatement(fn(): array => [$this->grammar->compileExists($this), $this->getBindings()]);
-        $this->observeBypass($reason, $statement);
+        $reason = $this->bypassReason();
+        if ($reason !== null || app(CacheRuntime::class)->locallyReadable()) {
+            $statement = new QueryStatement(fn(): array => [$this->grammar->compileExists($this), $this->getBindings()]);
+            $this->observeBypass($reason ?? 'unsupported_query_shape', $statement);
+        }
 
         return parent::exists();
     }
@@ -189,7 +192,7 @@ final class QueryBuilder extends Builder
         );
     }
 
-    public function insertGetId(array $values, $sequence = null): int|string
+    public function insertGetId(array $values, $sequence = null)
     {
         return $this->writeWithInvalidation(
             mutation: MutationType::INSERT,

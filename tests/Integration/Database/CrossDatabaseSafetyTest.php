@@ -4,18 +4,22 @@ namespace NormCache\Tests\Integration\Database;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Redis\Events\CommandExecuted;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Schema;
 use NormCache\Cache\BuildLeaseCoordinator;
 use NormCache\Cache\CacheStateResolver;
 use NormCache\Cache\QueryEntryRepository;
+use NormCache\Events\QueryCacheHit;
 use NormCache\Events\QueryCacheMiss;
 use NormCache\Planning\QueryPlanner;
 use NormCache\Tests\Concerns\NativeReadAssertions;
 use NormCache\Tests\Fixtures\Models\Author;
 use NormCache\Tests\TestCase;
 use NormCache\Traits\Cacheable;
+use NormCache\Values\CacheConfig;
 
 class CacheSafetyModel extends Model
 {
@@ -116,23 +120,46 @@ final class CrossDatabaseSafetyTest extends TestCase
 
     public function test_direct_pk_waiter_consumes_published_row(): void
     {
+        $originalConfig = $this->app->make(CacheConfig::class);
+        $this->app->instance(CacheConfig::class, CacheConfig::fromArray([
+            ...config('normcache'),
+            'stampede_wait_ms' => 50,
+        ]));
+        $this->app->forgetScopedInstances();
+
         $author = Author::create(['name' => 'Alice']);
         $query = Author::query()->whereKey($author->id)->limit(1)->toBase();
         $plan = app(QueryPlanner::class)->plan($query);
         $state = app(CacheStateResolver::class)->resolve($plan, 'u', 'unused');
         $lease = app(BuildLeaseCoordinator::class)->claim($plan, $state, 'u', 'unused');
         $row = DB::table('authors')->where('id', $author->id)->first();
-        Event::listen(QueryCacheMiss::class, function () use ($query, $plan, $state, $row, $lease): void {
-            app(QueryEntryRepository::class)->publish($query, $plan, $state, [$row], $lease);
+        $redis = Redis::connection('normcache-test');
+        $redis->setEventDispatcher($this->app->make('events'));
+        $published = false;
+        $redis->listen(function (CommandExecuted $event) use (&$published, $query, $plan, $state, $row, $lease): void {
+            if (!$published && strtolower($event->command) === 'brpop') {
+                $published = true;
+                app(QueryEntryRepository::class)->publish($query, $plan, $state, [$row], $lease);
+            }
         });
+        Event::fake([QueryCacheHit::class, QueryCacheMiss::class]);
 
         DB::flushQueryLog();
         DB::enableQueryLog();
-        $this->assertSame('Alice', Author::find($author->id)->name);
-        $queries = DB::getQueryLog();
-        DB::disableQueryLog();
+        try {
+            $this->assertSame('Alice', Author::find($author->id)->name);
+            $queries = DB::getQueryLog();
+        } finally {
+            DB::disableQueryLog();
+            $redis->unsetEventDispatcher();
+            $this->app->instance(CacheConfig::class, $originalConfig);
+            $this->app->forgetScopedInstances();
+        }
 
+        $this->assertTrue($published);
         $this->assertSame([], $queries, 'The owner published and woke the waiter before its retry.');
+        Event::assertDispatchedTimes(QueryCacheHit::class, 1);
+        Event::assertNotDispatched(QueryCacheMiss::class);
     }
 
     public function test_explicit_invalidation_covers_a_new_cascade(): void

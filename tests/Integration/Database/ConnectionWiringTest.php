@@ -120,4 +120,16 @@ final class ConnectionWiringTest extends TestCase
             DB::forgetExtension($name);
         }
     }
+
+    public function test_reconnecting_does_not_accumulate_before_starting_transaction_callbacks(): void
+    {
+        $connection = DB::connection();
+        $property = new \ReflectionProperty($connection, 'beforeStartingTransaction');
+        $initial = count($property->getValue($connection));
+
+        DB::reconnect();
+        DB::reconnect();
+
+        $this->assertSame($initial, count($property->getValue($connection)));
+    }
 }

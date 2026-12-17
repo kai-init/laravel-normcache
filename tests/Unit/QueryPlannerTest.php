@@ -111,11 +111,32 @@ final class QueryPlannerTest extends UnitTestCase
         foreach ([
             RawPost::query()->toBase()->orderByRaw('2'),
             RawPost::query()->toBase()->orderBy(DB::raw('2')),
+            RawPost::query()->toBase()->inOrderOf('id', [DB::raw('1')]),
         ] as $query) {
             $plan = $this->planner->plan($query);
 
             $this->assertNull($plan);
         }
+    }
+
+    public function test_in_order_of_skips_known_primary_key_sorting_while_filtered_where_in_keeps_it(): void
+    {
+        $inOrderOf = RawPost::query()->toBase()
+            ->whereIn('id', [3, 1, 2])
+            ->inOrderOf('id', [2, 3, 1]);
+        $inOrderPlan = $this->planner->plan($inOrderOf);
+        $this->assertSame(QueryPlan::CANONICAL, $inOrderPlan?->route);
+        $this->assertNull($this->planner->knownPrimaryKeys($inOrderOf, $inOrderPlan));
+
+        $filtered = RawPost::query()->toBase()
+            ->whereIn('id', array_filter([0, 3, 0, 1]))
+            ->orderBy('id');
+        $filteredPlan = $this->planner->plan($filtered);
+        $this->assertSame(QueryPlan::CANONICAL, $filteredPlan?->route);
+        $this->assertSame(
+            ['tokens' => ['i:1', 'i:3'], 'softDeleteMode' => null],
+            $this->planner->knownPrimaryKeys($filtered, $filteredPlan),
+        );
     }
 
     public function test_scalar_primary_key_wildcard_uses_direct_row(): void

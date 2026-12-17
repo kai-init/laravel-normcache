@@ -4,12 +4,14 @@ namespace NormCache\Tests\Integration\Cache\Redis;
 
 use Illuminate\Redis\Connections\PhpRedisConnection;
 use Illuminate\Redis\Connections\PredisClusterConnection;
+use Illuminate\Redis\RedisManager;
 use Illuminate\Support\Facades\Redis;
 use NormCache\Payload\MembershipCodec;
 use NormCache\Planning\TableIdentityResolver;
 use NormCache\Support\CacheKeyBuilder;
 use NormCache\Support\RedisProtocol;
 use NormCache\Support\RedisStore;
+use NormCache\Tests\Fixtures\Models\Author;
 use NormCache\Tests\TestCase;
 use NormCache\Values\CacheConfig;
 use Predis\Client;
@@ -594,5 +596,47 @@ final class RedisStoreTest extends TestCase
             token: $token,
         ));
         $this->assertNull($store->getRaw($mismatchRow));
+    }
+
+    public function test_non_empty_redis_connection_prefix_supports_full_read_write_and_control_cycle(): void
+    {
+        $originalManager = Redis::getFacadeRoot();
+        $unprefixed = $originalManager->connection('normcache-test');
+        $prefix = 'laravel_database_';
+        $redisConfig = config('database.redis');
+        $redisConfig['options']['prefix'] = $prefix;
+
+        Redis::swap(new RedisManager($this->app, $redisConfig['client'], $redisConfig));
+        $this->app->forgetInstance(RedisStore::class);
+        $this->app->forgetScopedInstances();
+
+        try {
+            $author = Author::query()->create(['name' => 'Prefixed']);
+            $readOne = static fn(): ?string => Author::query()->find($author->getKey())?->name;
+            $readAll = static fn(): array => Author::query()->orderBy('id')->get()->pluck('name')->all();
+
+            $this->assertSame('Prefixed', $readOne());
+            $this->assertSame(['Prefixed'], $readAll());
+            $this->assertWarmCacheHit($readOne);
+            $this->assertWarmCacheHit($readAll);
+
+            Author::query()->whereKey($author->getKey())->update(['name' => 'Updated']);
+            $this->assertSame('Updated', $readOne());
+            $this->assertSame(['Updated'], $readAll());
+            $this->assertWarmCacheHit($readOne);
+
+            $cache = $this->cacheManager();
+            $this->assertTrue($cache->disableCache());
+            $this->assertTrue($cache->cacheDisabled());
+            $this->assertSame('1', $unprefixed->get($prefix . $this->cacheKeys()->disabled()));
+            $this->assertNotNull($cache->enableCache());
+            $this->assertFalse($cache->cacheDisabled());
+            $this->assertTrue($cache->flushAll());
+            $this->assertSame('Updated', $readOne());
+        } finally {
+            Redis::swap($originalManager);
+            $this->app->forgetInstance(RedisStore::class);
+            $this->app->forgetScopedInstances();
+        }
     }
 }

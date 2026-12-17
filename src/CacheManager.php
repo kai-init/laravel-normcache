@@ -2,6 +2,7 @@
 
 namespace NormCache;
 
+use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -31,22 +32,22 @@ final readonly class CacheManager
      */
     public function invalidate(Model|string|array $targets, ?string $connection = null): bool
     {
-        $identities = [];
+        $resolved = [];
         $success = true;
 
         foreach (Arr::wrap($targets) as $target) {
-            $identity = $this->invalidationIdentity($target, $connection);
+            $entry = $this->invalidationTarget($target, $connection);
 
-            if ($identity === null) {
+            if ($entry === null) {
                 $success = false;
 
                 continue;
             }
 
-            $identities[] = $identity;
+            $resolved[] = $entry;
         }
 
-        return $this->invalidator->invalidateTables($identities) && $success;
+        return $this->invalidator->invalidateTables($resolved) && $success;
     }
 
     /**
@@ -55,53 +56,52 @@ final readonly class CacheManager
      */
     public function invalidateRows(Model|string $model, array $ids, ?string $connection = null): bool
     {
+        if (is_string($model)) {
+            if (!is_subclass_of($model, Model::class)) {
+                throw new \InvalidArgumentException(
+                    'invalidateRows() expects an Eloquent model or model class name.',
+                );
+            }
+
+            $model = new $model;
+        }
+
         if ($ids === []) {
             return true;
-        }
-        if (is_string($model)) {
-            $model = new $model;
         }
 
         if ($connection !== null) {
             $model = clone $model;
             $model->setConnection($connection);
         }
-        $table = $this->tables->resolve($model->getConnection(), $model->getTable());
+        $resolvedConnection = $model->getConnection();
+        $table = $this->tables->resolve($resolvedConnection, $model->getTable());
         if ($table === null) {
             return false;
         }
+        $target = [['table' => $table, 'connection' => $resolvedConnection]];
         $key = PrimaryKeyMetadata::fromKeyType($model->getKeyName(), $model->getKeyType());
         if ($key->family !== PrimaryKeyMetadata::INTEGER) {
-            return $this->invalidator->invalidateTables([$table]);
+            return $this->invalidator->invalidateTables($target);
         }
 
         $tokens = [];
         foreach ($ids as $id) {
             $token = $key->token($id);
             if ($token === null) {
-                return $this->invalidator->invalidateTables([$table]);
+                return $this->invalidator->invalidateTables($target);
             }
             $tokens[$token] = true;
             if (count($tokens) > $this->config->maxPreciseInvalidationKeys) {
-                return $this->invalidator->invalidateTables([$table]);
+                return $this->invalidator->invalidateTables($target);
             }
         }
 
-        return $this->invalidator->invalidateTables([$table], array_keys($tokens));
+        return $this->invalidator->invalidateTables($target, array_keys($tokens));
     }
 
-    public function invalidateTable(string $connection, string $table): bool
-    {
-        return $this->invalidate($table, $connection);
-    }
-
-    /** @param list<string> $tables */
-    public function invalidateTables(string $connection, array $tables): bool
-    {
-        return $this->invalidate($tables, $connection);
-    }
-
-    private function invalidationIdentity(mixed $target, ?string $connection): ?TableIdentity
+    /** @return array{table: TableIdentity, connection: Connection}|null */
+    private function invalidationTarget(mixed $target, ?string $connection): ?array
     {
         if (is_string($target) && is_a($target, Model::class, true)) {
             $target = new $target;
@@ -113,7 +113,10 @@ final readonly class CacheManager
                 $target->setConnection($connection);
             }
 
-            return $this->tables->resolve($target->getConnection(), $target->getTable());
+            $resolvedConnection = $target->getConnection();
+            $table = $this->tables->resolve($resolvedConnection, $target->getTable());
+
+            return $table === null ? null : ['table' => $table, 'connection' => $resolvedConnection];
         }
 
         if (!is_string($target)) {
@@ -122,7 +125,10 @@ final readonly class CacheManager
             );
         }
 
-        return $this->tables->resolve(DB::connection($connection), $target);
+        $resolvedConnection = DB::connection($connection);
+        $table = $this->tables->resolve($resolvedConnection, $target);
+
+        return $table === null ? null : ['table' => $table, 'connection' => $resolvedConnection];
     }
 
     public function flushTag(string $tag): bool

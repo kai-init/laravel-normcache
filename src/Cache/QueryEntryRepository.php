@@ -150,6 +150,19 @@ final readonly class QueryEntryRepository
 
         $rowKey = $this->keys->row($plan->root, $generation, $pkToken);
         $row = is_string($raw) ? $this->codec->decode($raw, $epoch, $plan->primaryKey, $pkToken) : null;
+        if ($row === null && is_string($raw)) {
+            $payloadEpoch = $this->codec->epoch($raw);
+            if ($payloadEpoch !== null) {
+                $refreshed = $this->refreshIfNewerEpoch($payloadEpoch, $epoch);
+                if ($refreshed === null) {
+                    return null;
+                }
+                if ($refreshed !== $epoch) {
+                    $epoch = $refreshed;
+                    $row = $this->codec->decode($raw, $epoch, $plan->primaryKey, $pkToken);
+                }
+            }
+        }
         $reason = $row === false ? 'corrupt_payload' : null;
         $row = $row ?: null;
         if ($row !== null && $plan->softDeleteMode !== null && $plan->deletedAtColumn !== null
@@ -229,6 +242,11 @@ final readonly class QueryEntryRepository
             return null;
         }
 
+        $epoch = $this->refreshIfNewerEpoch((string) $membership->epoch, $epoch);
+        if ($epoch === null) {
+            return null;
+        }
+
         $generation = $entry->generation ?? '0';
         $staleEnvelope = $membership->epoch !== $epoch || $membership->generation !== $generation;
         if ($entry->kind === RedisProtocol::OVERLAY && !$staleEnvelope && $membership->tagVersion === null) {
@@ -247,7 +265,7 @@ final readonly class QueryEntryRepository
 
         $prefix = null;
         if ($entry->rows === null || $entry->kind === RedisProtocol::OVERLAY) {
-            if ($namespace === 'u' && ($membership->epoch < $epoch || $membership->generation !== $generation)) {
+            if ($namespace === 'u' && ($membership->epoch !== $epoch || $membership->generation !== $generation)) {
                 $state = $this->states->resolve($plan, $namespace, $queryHash);
 
                 return !$this->runtime->readable($state->epoch) ? null : new CacheRead($state, ReadOutcome::MISS);
@@ -317,18 +335,36 @@ final readonly class QueryEntryRepository
         return $rows;
     }
 
-    private function readScalar(CacheState $state, string $payload): CacheRead
+    private function readScalar(CacheState $state, string $payload): ?CacheRead
     {
         $result = $this->serializer->decode($payload);
         if (!is_array($result) || !is_string($result[0] ?? null)
             || !is_array($result[2] ?? null) || !$this->isNumericAggregate($result[2])) {
             return new CacheRead($state, ReadOutcome::MISS, reason: 'corrupt_payload');
         }
+        $epoch = $this->refreshIfNewerEpoch($result[0], $state->epoch);
+        if ($epoch === null) {
+            return null;
+        }
+        if ($epoch !== $state->epoch) {
+            $state = new CacheState($state->key, $epoch, $state->version, $state->generation, $state->tag, $state->tagKey);
+        }
         if ($result[0] !== $state->epoch || ($result[1] ?? null) !== $state->tag) {
             return new CacheRead($state, ReadOutcome::MISS);
         }
 
         return new CacheRead($state, ReadOutcome::HIT, [(object) $result[2]]);
+    }
+
+    private function refreshIfNewerEpoch(string $candidate, string $current): ?string
+    {
+        if (!ctype_digit($candidate) || !ctype_digit($current) || (int) $candidate <= (int) $current) {
+            return $current;
+        }
+
+        $this->runtime->forgetEpoch();
+
+        return $this->runtime->readableEpoch();
     }
 
     private function isNumericAggregate(array $attributes): bool
@@ -395,12 +431,12 @@ final readonly class QueryEntryRepository
             }
         }
 
-        $atomic = !$direct && $this->store->supportsAtomicMget();
+        $atomic = $this->store->supportsAtomicMget();
         [$versionKeys, $expectedVersions] = $this->states->validationPairs(
             $plan,
             $state,
-            epoch: $atomic && ($plan->isScalar() || $twoPhase),
-            tag: $atomic,
+            epoch: $atomic,
+            tag: $atomic && !$direct,
         );
 
         return $this->store->publishVersionedEntries(

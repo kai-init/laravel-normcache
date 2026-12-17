@@ -192,10 +192,10 @@ final class PendingInvalidationTest extends TestCase
             $first->beginTransaction();
             $secondary->beginTransaction();
             $old = app(Invalidator::class);
-            $this->assertTrue($old->invalidateTables([$firstTable]));
-            $this->assertTrue($old->invalidateTables([$secondaryTable]));
-            $this->assertTrue($old->hasPending('testing'));
-            $this->assertTrue($old->hasPending($secondaryName));
+            $this->assertTrue($old->invalidateTables([['table' => $firstTable, 'connection' => $first]]));
+            $this->assertTrue($old->invalidateTables([['table' => $secondaryTable, 'connection' => $secondary]]));
+            $this->assertTrue($old->hasPending($first));
+            $this->assertTrue($old->hasPending($secondary));
 
             $firstPdo->commit();
             $this->assertFalse($firstPdo->inTransaction());
@@ -205,12 +205,12 @@ final class PendingInvalidationTest extends TestCase
             NormCache::clearResolvedInstances();
             $new = app(Invalidator::class);
             $this->assertNotSame($old, $new);
-            $this->assertFalse($new->hasPending('testing'));
-            $this->assertTrue($new->hasPending($secondaryName));
+            $this->assertFalse($new->hasPending($first));
+            $this->assertTrue($new->hasPending($secondary));
             $this->assertTrue($secondaryPdo->inTransaction());
 
             $secondary->rollBack();
-            $this->assertFalse($new->hasPending($secondaryName));
+            $this->assertFalse($new->hasPending($secondary));
         } finally {
             if ($secondaryPdo instanceof \PDO && $secondaryPdo->inTransaction()) {
                 $secondaryPdo->rollBack();
@@ -223,6 +223,95 @@ final class PendingInvalidationTest extends TestCase
             }
             DB::disconnect($secondaryName);
             DB::purge($secondaryName);
+        }
+    }
+
+    public static function otherConnectionCompletions(): array
+    {
+        return [
+            'other rollback' => [false],
+            'other commit' => [true],
+        ];
+    }
+
+    #[DataProvider('otherConnectionCompletions')]
+    public function test_same_name_connections_only_finish_their_own_invalidations(bool $commitOther): void
+    {
+        $base = DB::connection('testing');
+        $writer = DB::connection('testing::write');
+        $this->assertSame($base->getName(), $writer->getName());
+        $this->assertNotSame($base->getPdo(), $writer->getPdo());
+
+        $this->assertSame('Before', Author::query()->findOrFail(1)->name);
+        $this->assertWarmFind(1, 'Before');
+        $table = app(TableIdentityResolver::class)->resolve($base, 'authors');
+        $key = $this->cacheKeys()->version($table);
+        $before = (int) $this->cacheStore()->getRaw($key);
+
+        try {
+            $writer->beginTransaction();
+            $writer->table('authors')->where('id', 1)->update(['name' => 'Committed by writer']);
+            $this->assertTrue(NormCache::invalidateRows(Author::class, [1], 'testing::write'));
+            $this->assertSame($before, (int) $this->cacheStore()->getRaw($key));
+
+            $base->beginTransaction();
+            if ($commitOther) {
+                $base->commit();
+            } else {
+                $base->rollBack();
+            }
+            $this->assertSame($before, (int) $this->cacheStore()->getRaw($key));
+
+            $writer->commit();
+            $this->assertSame('Committed by writer', Author::query()->findOrFail(1)->name);
+            $this->assertSame($before + 1, (int) $this->cacheStore()->getRaw($key));
+            $this->assertWarmFind(1, 'Committed by writer');
+        } finally {
+            if ($base->transactionLevel() > 0) {
+                $base->rollBack();
+            }
+            if ($writer->transactionLevel() > 0) {
+                $writer->rollBack();
+            }
+            DB::purge('testing::write');
+        }
+    }
+
+    public function test_same_name_reader_recovers_a_writer_commit_that_threw(): void
+    {
+        $writer = DB::connection('testing::write');
+        $original = $writer->getPdo();
+        $pdo = $this->createThrowingCommitPdo();
+        $writer->setPdo($pdo);
+        $invalidator = app(Invalidator::class);
+
+        try {
+            $this->assertSame('Before', Author::query()->findOrFail(1)->name);
+            $writer->beginTransaction();
+            $writer->table('authors')->where('id', 1)->update(['name' => 'Committed before exception']);
+            $this->assertTrue(NormCache::invalidateRows(Author::class, [1], 'testing::write'));
+
+            $this->assertWarmFind(1, 'Before');
+            $this->assertTrue($invalidator->hasPending($writer));
+
+            try {
+                $writer->commit();
+                $this->fail('Expected commit to throw');
+            } catch (\RuntimeException $exception) {
+                $this->assertSame('Lost acknowledgement', $exception->getMessage());
+            }
+
+            $this->assertFalse($pdo->inTransaction());
+            $this->assertTrue($invalidator->hasPending($writer));
+            $this->assertSame('Committed before exception', Author::query()->findOrFail(1)->name);
+            $this->assertFalse($invalidator->hasPending($writer));
+            $this->assertWarmFind(1, 'Committed before exception');
+        } finally {
+            if ($pdo->inTransaction()) {
+                $writer->rollBack();
+            }
+            $writer->setPdo($original);
+            DB::purge('testing::write');
         }
     }
 
@@ -696,6 +785,6 @@ final class PendingInvalidationTest extends TestCase
 
     private function pending(): array
     {
-        return array_values(app(PendingInvalidations::class)->tables['testing'] ?? []);
+        return array_values(app(PendingInvalidations::class)->tables[spl_object_id(DB::connection('testing'))] ?? []);
     }
 }

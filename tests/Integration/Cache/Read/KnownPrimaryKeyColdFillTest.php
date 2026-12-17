@@ -128,6 +128,36 @@ final class KnownPrimaryKeyColdFillTest extends TestCase
         $this->assertCount(1, $queries);
     }
 
+    public function test_in_order_of_preserves_requested_primary_key_order_on_cold_and_warm_reads(): void
+    {
+        $requested = [$this->ids[2], $this->ids[0], $this->ids[1]];
+        $read = fn() => RawPost::query()->toBase()
+            ->whereIn('id', [$this->ids[0], $this->ids[1], $this->ids[2]])
+            ->inOrderOf('id', $requested)
+            ->get();
+
+        [$cold, $coldQueries] = $this->observe($read);
+        $this->assertSame($requested, $cold->pluck('id')->all());
+        $this->assertCount(2, $coldQueries);
+
+        [$warm, $warmQueries] = $this->observe($read);
+        $this->assertSame($requested, $warm->pluck('id')->all());
+        $this->assertSame([], $warmQueries);
+    }
+
+    public function test_filtered_non_sequential_where_in_ids_still_skip_id_discovery(): void
+    {
+        $ids = array_filter([0, $this->ids[1], 0, $this->ids[0]]);
+        [$rows, $queries] = $this->observe(fn() => RawPost::query()->toBase()
+            ->whereIn('id', $ids)
+            ->orderBy('id')
+            ->get());
+
+        $this->assertSame([$this->ids[0], $this->ids[1]], $rows->pluck('id')->all());
+        $this->assertCount(1, $queries);
+        $this->assertIntegerPrimaryKeyBatch($queries[0], [$this->ids[0], $this->ids[1]]);
+    }
+
     public function test_unordered_and_limited_queries_keep_id_discovery(): void
     {
         foreach ([

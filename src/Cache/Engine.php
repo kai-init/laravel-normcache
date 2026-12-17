@@ -40,7 +40,7 @@ final readonly class Engine
         callable $primaryDatabase,
     ): array {
         $connection = $query->getConnection();
-        if (!$this->invalidator->reconcileOrphaned($connection)) {
+        if (!$this->invalidator->reconcileForRead($connection)) {
             $this->observer->begin();
 
             return $this->bypass($query, 'transaction_active', $statement, $primaryDatabase);
@@ -89,12 +89,14 @@ final readonly class Engine
             $queryHash = $plan->isDirectPrimaryKey() && !$this->observer->observing() ? '' : $hash->value();
             $lease = $cached->lease ?? $this->container->make(BuildLeaseCoordinator::class)->claim($plan, $cached->state, $namespace, $queryHash);
         } catch (\Throwable $exception) {
+            if ($cached->lease !== null) {
+                $this->container->make(BuildLeaseCoordinator::class)->release($cached->lease);
+            }
             $this->runtime->fail($exception);
 
             return $database();
         }
 
-        $this->observer->read(ReadOutcome::MISS, $query, $plan, $queryHash, $statement, $cached->reason);
         if (!$lease->owner) {
             try {
                 if ($lease->wakeKey !== null) {
@@ -112,8 +114,12 @@ final readonly class Engine
                 return $database();
             }
 
+            $this->observer->read(ReadOutcome::MISS, $query, $plan, $queryHash, $statement, $cached->reason);
+
             return $primaryDatabase();
         }
+
+        $this->observer->read(ReadOutcome::MISS, $query, $plan, $queryHash, $statement, $cached->reason);
 
         $rows = null;
         $reused = [];

@@ -3,7 +3,11 @@
 namespace NormCache\Tests\Integration\Cache\Invalidation;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Query\Grammars\SQLiteGrammar;
+use Illuminate\Database\Query\Processors\SQLiteProcessor;
+use Illuminate\Database\SQLiteConnection;
 use Illuminate\Support\Facades\DB;
+use NormCache\Cache\PendingInvalidations;
 use NormCache\Facades\NormCache;
 use NormCache\Planning\TableIdentityResolver;
 use NormCache\Tests\Fixtures\Models\Author;
@@ -98,7 +102,7 @@ final class PublicInvalidationTest extends TestCase
     public function test_table_invalidation_is_broad_and_boolean(): void
     {
         RawPost::query()->toBase()->get();
-        $this->assertTrue(NormCache::invalidateTable('testing', 'posts'));
+        $this->assertTrue(NormCache::invalidate('posts', 'testing'));
 
         DB::flushQueryLog();
         DB::enableQueryLog();
@@ -249,5 +253,101 @@ final class PublicInvalidationTest extends TestCase
         NormCache::invalidateRows(Post::class, ['01']);
         NormCache::invalidateRows(Post::class, range(1, 1001));
         $this->assertSame($before + 2, (int) $this->cacheStore()->getRaw($generation));
+    }
+
+    public function test_invalidate_rows_rejects_non_model_class_names(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        NormCache::invalidateRows('posts', [1]);
+    }
+
+    public function test_runtime_disabled_manual_invalidation_returns_true_without_bumping_versions(): void
+    {
+        $table = app(TableIdentityResolver::class)->resolve(DB::connection(), 'posts');
+        $version = $this->cacheKeys()->version($table);
+        $before = (int) ($this->cacheStore()->getRaw($version) ?? '0');
+
+        $this->assertTrue(NormCache::disableCache());
+        $this->assertTrue(NormCache::invalidate(Post::class));
+        $this->assertTrue(NormCache::invalidateRows(Post::class, [$this->postId]));
+        $this->assertSame($before, (int) ($this->cacheStore()->getRaw($version) ?? '0'));
+    }
+
+    public function test_unnamed_connection_can_invalidate_after_its_transaction_finishes(): void
+    {
+        if (DB::connection()->getDriverName() !== 'sqlite') {
+            $this->markTestSkipped('Uses a standalone unnamed SQLite connection.');
+        }
+
+        $database = tempnam(sys_get_temp_dir(), 'normcache-unnamed-');
+        $this->assertIsString($database);
+        $pdo = new \PDO('sqlite:' . $database);
+        $pdo->exec('create table posts (id integer primary key, title text not null)');
+        $pdo->exec("insert into posts (id, title) values (1, 'Before')");
+        $unnamed = new SQLiteConnection($pdo, $database, '', [
+            'driver' => 'sqlite',
+            'database' => $database,
+            'prefix' => '',
+            'normcache_scope' => 'unnamed-manual-scope',
+        ]);
+        $unnamed->setQueryGrammar(new SQLiteGrammar($unnamed));
+        $unnamed->setPostProcessor(new SQLiteProcessor);
+
+        $model = new class extends Model
+        {
+            protected $table = 'posts';
+
+            public ?SQLiteConnection $unnamedConnection = null;
+
+            public function getConnection()
+            {
+                return $this->unnamedConnection ?? parent::getConnection();
+            }
+        };
+        $model->unnamedConnection = $unnamed;
+
+        $table = app(TableIdentityResolver::class)->resolve($unnamed, 'posts');
+        $this->assertNotNull($table);
+        $versionKey = $this->cacheKeys()->version($table);
+        $before = (int) ($this->cacheStore()->getRaw($versionKey) ?? '0');
+
+        try {
+            // Default connection is in a transaction, but the unnamed connection is not: must invalidate immediately.
+            DB::beginTransaction();
+            $this->assertTrue(NormCache::invalidate($model));
+            $this->assertSame($before + 1, (int) $this->cacheStore()->getRaw($versionKey));
+            DB::rollBack();
+
+            $pending = app(PendingInvalidations::class);
+            $unnamed->beginTransaction();
+            $unnamed->table('posts')->where('id', 1)->update(['title' => 'Rolled back']);
+            $this->assertFalse(NormCache::invalidateRows($model, [1]));
+            $unnamed->rollBack();
+            $this->assertSame('Before', $unnamed->table('posts')->where('id', 1)->value('title'));
+            $this->assertSame([], $pending->connections);
+            $this->assertSame($before + 1, (int) $this->cacheStore()->getRaw($versionKey));
+
+            $unnamed->beginTransaction();
+            $unnamed->table('posts')->where('id', 1)->update(['title' => 'Committed']);
+            $this->assertFalse(NormCache::invalidate($model));
+            $unnamed->commit();
+            $this->assertSame('Committed', $unnamed->table('posts')->where('id', 1)->value('title'));
+            $this->assertSame([], $pending->connections);
+            $this->assertSame($before + 1, (int) $this->cacheStore()->getRaw($versionKey));
+
+            $this->assertTrue(NormCache::invalidateRows($model, [1]));
+            $this->assertSame($before + 2, (int) $this->cacheStore()->getRaw($versionKey));
+        } finally {
+            if (DB::connection()->transactionLevel() > 0) {
+                DB::rollBack();
+            }
+            if ($unnamed->transactionLevel() > 0) {
+                $unnamed->rollBack();
+            }
+            if (is_file($database)) {
+                unlink($database);
+            }
+        }
     }
 }

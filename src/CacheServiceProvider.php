@@ -71,9 +71,16 @@ final class CacheServiceProvider extends ServiceProvider
             if ($config->debugbar && $app->bound('debugbar') && class_exists(TimeDataCollector::class)) {
                 $debugbar = $app->make('debugbar');
 
-                if (!method_exists($debugbar, 'isEnabled') || $debugbar->isEnabled()) {
-                    $collector = new DebugBarCollector;
-                    $debugbar->addCollector($collector);
+                if (is_object($debugbar) && (!method_exists($debugbar, 'isEnabled') || $debugbar->isEnabled())) {
+                    if (method_exists($debugbar, 'hasCollector') && $debugbar->hasCollector('normcache')) {
+                        $existing = $debugbar->getCollector('normcache');
+                        if ($existing instanceof DebugBarCollector) {
+                            $collector = $existing;
+                        }
+                    } else {
+                        $collector = new DebugBarCollector;
+                        $debugbar->addCollector($collector);
+                    }
                 }
             }
 
@@ -97,7 +104,14 @@ final class CacheServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
-        $registerBeforeTransaction = function (Connection $connection): void {
+        /** @var \WeakMap<Connection, true> $registeredConnections */
+        $registeredConnections = new \WeakMap;
+        $registerBeforeTransaction = function (Connection $connection) use ($registeredConnections): void {
+            if (isset($registeredConnections[$connection])) {
+                return;
+            }
+
+            $registeredConnections[$connection] = true;
             $connection->beforeStartingTransaction(function (Connection $connection): void {
                 $this->app->make(Invalidator::class)->reconcileOrphaned($connection);
             });
@@ -112,15 +126,16 @@ final class CacheServiceProvider extends ServiceProvider
         });
 
         Event::listen(TransactionCommitting::class, function (TransactionCommitting $event): void {
-            $this->app->make(Invalidator::class)->committing((string) $event->connection->getName());
+            $this->app->make(Invalidator::class)->committing($event->connection);
         });
 
         Event::listen(TransactionBeginning::class, function (TransactionBeginning $event): void {
-            $name = (string) $event->connection->getName();
+            $connection = $event->connection;
 
             try {
-                $event->connection->afterCommit(function () use ($name): void {
-                    $this->app->make(Invalidator::class)->commit($name);
+                // Laravel can run callbacks for another handle sharing the same connection name.
+                $connection->afterCommit(function () use ($connection): void {
+                    $this->app->make(Invalidator::class)->reconcileOrphaned($connection);
                 });
             } catch (\Throwable $exception) {
                 $this->app->make(FailureReporter::class)->cacheUnavailable($exception);
@@ -129,13 +144,13 @@ final class CacheServiceProvider extends ServiceProvider
 
         Event::listen(TransactionCommitted::class, function (TransactionCommitted $event): void {
             if ($event->connection->transactionLevel() === 0) {
-                $this->app->make(Invalidator::class)->commit((string) $event->connection->getName());
+                $this->app->make(Invalidator::class)->commit($event->connection);
             }
         });
 
         Event::listen(TransactionRolledBack::class, function (TransactionRolledBack $event): void {
             if ($event->connection->transactionLevel() === 0) {
-                $this->app->make(Invalidator::class)->rollback((string) $event->connection->getName());
+                $this->app->make(Invalidator::class)->rollback($event->connection);
             }
         });
 

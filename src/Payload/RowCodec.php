@@ -38,4 +38,11 @@ final readonly class RowCodec
 
         return $data[0] === $epoch ? (object) $data[1] : null;
     }
+
+    public function epoch(string $payload): ?string
+    {
+        $data = $this->serializer->decode($payload);
+
+        return is_array($data) && is_string($data[0] ?? null) ? $data[0] : null;
+    }
 }

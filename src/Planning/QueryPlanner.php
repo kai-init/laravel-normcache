@@ -64,7 +64,11 @@ final class QueryPlanner
         }
 
         $order = $query->orders[0];
-        if (!$this->resolvesToColumn($plan->root, $order['column'], $plan->primaryKey->column)) {
+        if (
+            isset($order['type'])
+            || !isset($order['direction'])
+            || !$this->resolvesToColumn($plan->root, $order['column'], $plan->primaryKey->column)
+        ) {
             return null;
         }
 
@@ -156,7 +160,7 @@ final class QueryPlanner
 
         // Replacing the wildcard can change positional ordering in raw expressions.
         foreach ($query->orders ?? [] as $order) {
-            if (!is_string($order['column'] ?? null)) {
+            if (!is_string($order['column'] ?? null) || $this->containsExpression($order)) {
                 return false;
             }
         }
@@ -249,7 +253,7 @@ final class QueryPlanner
         // setBindings() can change the executed IDs without changing the predicate.
         $expected = match ($primaryWhere['type']) {
             'Basic' => [$primaryWhere['value']],
-            'In' => $primaryWhere['values'],
+            'In' => array_values($primaryWhere['values']),
             'InRaw' => [],
             default => null,
         };

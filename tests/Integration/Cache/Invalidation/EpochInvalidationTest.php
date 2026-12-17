@@ -203,4 +203,91 @@ final class EpochInvalidationTest extends TestCase
 
         $this->assertSame('Changed', $read());
     }
+
+    public function test_stale_epoch_worker_adopts_newer_epoch_payloads_instead_of_clobbering_them(): void
+    {
+        Author::query()->toBase()->insert(['id' => 1, 'name' => 'Author']);
+        RawPost::query()->toBase()->insert([
+            'id' => 1, 'title' => 'Before', 'views' => 1, 'published' => true,
+            'author_id' => 1, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        // Memoize epoch 0 in the current worker scope.
+        $this->assertSame('Before', RawPost::query()->toBase()->where('id', 1)->first()?->title);
+        $this->assertSame('Before', RawPost::query()->toBase()->where('published', true)->limit(1)->get()->first()?->title);
+        $this->assertSame(1, RawPost::query()->toBase()->where('published', true)->count());
+
+        // Another worker flushes the epoch and writes fresh epoch-1 data.
+        DB::connection()->getPdo()->exec("update posts set title = 'After', views = 2 where id = 1");
+        $this->assertTrue($this->foreignCacheManager()->flushAll());
+        $this->app->forgetScopedInstances();
+
+        $this->assertSame('After', RawPost::query()->toBase()->where('id', 1)->first()?->title);
+        $this->assertSame('After', RawPost::query()->toBase()->where('published', true)->limit(1)->get()->first()?->title);
+        $this->assertSame(1, RawPost::query()->toBase()->where('published', true)->count());
+
+        // Each stale-epoch worker (direct-pk, limit(1) canonical, scalar) catches up to epoch 1 instead of clobbering.
+        $checks = [
+            fn() => $this->assertSame('After', RawPost::query()->toBase()->where('id', 1)->first()?->title),
+            fn() => $this->assertSame('After', RawPost::query()->toBase()->where('published', true)->limit(1)->get()->first()?->title),
+            fn() => $this->assertSame(1, RawPost::query()->toBase()->where('published', true)->count()),
+        ];
+
+        foreach ($checks as $check) {
+            $staleRuntime = new CacheRuntime(
+                $this->app->make(CacheConfig::class),
+                $this->app->make(RedisStore::class),
+                $this->app->make(CacheKeyBuilder::class),
+                $this->app->make(FailureReporter::class),
+            );
+            $staleRuntime->rememberState('0', false);
+            $this->app->forgetScopedInstances();
+            $this->app->instance(CacheRuntime::class, $staleRuntime);
+
+            DB::flushQueryLog();
+            DB::enableQueryLog();
+            try {
+                $check();
+                $this->assertSame([], DB::getQueryLog());
+            } finally {
+                DB::disableQueryLog();
+            }
+            $this->assertSame('1', $staleRuntime->epoch());
+        }
+
+        // An up-to-date worker still hits the epoch-1 entries with zero SQL.
+        $this->app->forgetScopedInstances();
+        $this->assertWarmCacheHit(fn() => RawPost::query()->toBase()->where('id', 1)->first());
+        $this->assertWarmCacheHit(fn() => RawPost::query()->toBase()->where('published', true)->limit(1)->get());
+        $this->assertWarmCacheHit(fn() => RawPost::query()->toBase()->where('published', true)->count());
+    }
+
+    public function test_direct_pk_cold_fill_racing_an_epoch_advance_does_not_publish_stale_row(): void
+    {
+        if (!$this->cacheStore()->supportsAtomicMget()) {
+            $this->markTestSkipped('Atomic cross-slot epoch validation runs on standalone Redis.');
+        }
+
+        Author::query()->toBase()->insert(['id' => 1, 'name' => 'Author']);
+        RawPost::query()->toBase()->insert([
+            'id' => 1, 'title' => 'Before', 'views' => 0, 'published' => true,
+            'author_id' => 1, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $changed = false;
+        DB::listen(function ($event) use (&$changed): void {
+            if (!$changed && str_contains($event->sql, 'from ' . DB::connection()->getQueryGrammar()->wrapTable('posts'))) {
+                $changed = true;
+                DB::connection()->getPdo()->exec("update posts set title = 'Changed' where id = 1");
+                $this->cacheStore()->increment($this->cacheKeys()->epoch());
+            }
+        });
+
+        RawPost::query()->toBase()->where('id', 1)->first();
+        $this->assertTrue($changed);
+        $this->assertSame([], $this->cacheKeysMatching(':r:g'));
+
+        $this->app->forgetScopedInstances();
+        $this->assertSame('Changed', RawPost::query()->toBase()->where('id', 1)->first()?->title);
+    }
 }

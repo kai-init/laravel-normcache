@@ -6,7 +6,6 @@ use Illuminate\Contracts\Database\Query\Expression;
 use Illuminate\Database\Connection;
 use Illuminate\Database\MySqlConnection;
 use Illuminate\Database\SQLiteConnection;
-use Illuminate\Support\Facades\DB;
 use NormCache\Cache\CacheRuntime;
 use NormCache\Cache\PendingInvalidations;
 use NormCache\Database\QueryBuilder;
@@ -51,7 +50,7 @@ final class Invalidator
             $connectionName = (string) $connection->getName();
             $inPhysicalTx = $this->inPhysicalTransaction($connection);
 
-            if (!$inPhysicalTx && $this->hasPending($connectionName)) {
+            if (!$inPhysicalTx && $this->hasPending($connection)) {
                 $this->reconcileOrphaned($connection);
             }
 
@@ -173,16 +172,17 @@ final class Invalidator
         $this->applyMany($batch);
     }
 
-    public function commit(string $connection): void
+    public function commit(Connection $connection): void
     {
         if (!$this->hasPending($connection)) {
             return;
         }
 
-        $reason = $this->pending->global[$connection] ?? null;
-        unset($this->pending->global[$connection]);
-        $unconditional = isset($this->pending->unconditional[$connection]);
-        $batch = $this->pullInvalidations($connection);
+        $id = spl_object_id($connection);
+        $reason = $this->pending->global[$id] ?? null;
+        unset($this->pending->global[$id]);
+        $unconditional = isset($this->pending->unconditional[$id]);
+        $batch = $this->pullInvalidations($id);
 
         if (!$unconditional) {
             // The cache may have been enabled on another worker while the transaction was open.
@@ -209,51 +209,66 @@ final class Invalidator
         $this->applyMany($invalidations);
     }
 
-    public function committing(string $connection): void
+    public function committing(Connection $connection): void
     {
         if ($this->hasPending($connection)) {
-            $this->pending->commitAttempts[$connection] = true;
+            $this->pending->commitAttempts[spl_object_id($connection)] = true;
         }
     }
 
-    public function rollback(string $connection): void
+    public function rollback(Connection $connection): void
     {
-        if (isset($this->pending->commitAttempts[$connection]) && $this->hasPending($connection)) {
-            $this->reconcileOrphaned($this->pending->connections[$connection]);
+        $id = spl_object_id($connection);
+        if (isset($this->pending->commitAttempts[$id])) {
+            $this->reconcileOrphaned($connection);
 
             return;
         }
 
         unset(
-            $this->pending->tables[$connection],
-            $this->pending->global[$connection],
-            $this->pending->connections[$connection],
-            $this->pending->commitAttempts[$connection],
-            $this->pending->unconditional[$connection],
+            $this->pending->tables[$id],
+            $this->pending->global[$id],
+            $this->pending->connections[$id],
+            $this->pending->commitAttempts[$id],
+            $this->pending->unconditional[$id],
         );
     }
 
-    public function hasPending(string $connection): bool
+    public function hasPending(Connection $connection): bool
     {
-        return isset($this->pending->tables[$connection])
-            || isset($this->pending->global[$connection]);
+        return isset($this->pending->connections[spl_object_id($connection)]);
     }
 
     public function reconcileOrphaned(Connection $connection): bool
     {
-        $name = (string) $connection->getName();
-        if (!$this->hasPending($name)) {
+        if (!$this->hasPending($connection)) {
             return true;
         }
 
-        $origin = $this->pending->connections[$name] ?? $connection;
-        if ($this->inPhysicalTransaction($origin)) {
+        if ($this->inPhysicalTransaction($connection)) {
             return false;
         }
 
-        $this->commit($name);
+        $this->commit($connection);
 
         return true;
+    }
+
+    public function reconcileForRead(Connection $connection): bool
+    {
+        if ($this->pending->connections === []) {
+            return true;
+        }
+
+        $name = $connection->getName();
+        foreach ($this->pending->connections as $origin) {
+            if ($origin !== $connection && $origin->getName() === $name) {
+                // Recover a finished sibling before reading shared cached rows, without blocking on an active one.
+                $this->reconcileOrphaned($origin);
+            }
+        }
+
+        return $this->reconcileOrphaned($connection);
     }
 
     public function reconcileAllOrphaned(): void
@@ -276,40 +291,58 @@ final class Invalidator
     }
 
     /**
-     * @param  list<TableIdentity>  $tables
+     * @param  list<array{table: TableIdentity, connection: Connection}>  $targets
      * @param  list<string>  $tokens
      */
-    public function invalidateTables(array $tables, array $tokens = []): bool
+    public function invalidateTables(array $targets, array $tokens = []): bool
     {
-        if ($tables === [] || !$this->config->enabled) {
-            return $tables === [];
+        if ($targets === [] || !$this->config->enabled) {
+            return $targets === [];
         }
 
         $byConnection = [];
-        foreach ($tables as $table) {
-            $byConnection[$table->connection][$table->encoded] = $table;
+        foreach ($targets as $target) {
+            $connection = $target['connection'];
+            $table = $target['table'];
+            $id = spl_object_id($connection);
+            $byConnection[$id]['connection'] = $connection;
+            $byConnection[$id]['tables'][$table->encoded] = $table;
         }
 
         $immediate = [];
+        $success = true;
         $broad = $tokens === [];
         $invalidating = $this->runtime->invalidating();
-        foreach ($byConnection as $name => $identities) {
-            $connection = DB::connection($name);
-            if ($this->inPhysicalTransaction($connection)) {
-                foreach ($identities as $table) {
+        foreach ($byConnection as $group) {
+            $connection = $group['connection'];
+            $inPhysicalTx = $this->inPhysicalTransaction($connection);
+
+            if (!$inPhysicalTx && $this->hasPending($connection)) {
+                $this->reconcileOrphaned($connection);
+            }
+
+            if ($inPhysicalTx) {
+                if ($connection->getEventDispatcher() === null) {
+                    $success = false;
+
+                    continue;
+                }
+
+                foreach ($group['tables'] as $table) {
                     $this->queueInvalidation($table, $broad, $tokens, $connection, $invalidating);
                 }
 
                 continue;
             }
 
-            foreach ($identities as $table) {
-                $immediate[$table->encoded] = compact('table', 'broad', 'tokens');
+            if ($invalidating) {
+                foreach ($group['tables'] as $table) {
+                    $immediate[$table->encoded] = compact('table', 'broad', 'tokens');
+                }
             }
         }
 
-        return $immediate === []
-            || ($invalidating && $this->applyMany(array_values($immediate)));
+        return $this->applyMany(array_values($immediate)) && $success;
     }
 
     /** @param list<string> $tokens */
@@ -320,8 +353,8 @@ final class Invalidator
         Connection $connection,
         bool $invalidating,
     ): void {
-        $this->rememberPendingConnection($connection, $invalidating);
-        $current = $this->pending->tables[$table->connection][$table->hash] ?? null;
+        $id = $this->rememberPendingConnection($connection, $invalidating);
+        $current = $this->pending->tables[$id][$table->hash] ?? null;
         $broad = $broad || ($current['broad'] ?? false);
         $tokenSet = $broad ? [] : ($current['tokens'] ?? []) + array_fill_keys($tokens, true);
 
@@ -330,7 +363,7 @@ final class Invalidator
             $tokenSet = [];
         }
 
-        $this->pending->tables[$table->connection][$table->hash] = [
+        $this->pending->tables[$id][$table->hash] = [
             'table' => $table,
             'broad' => $broad,
             'tokens' => $tokenSet,
@@ -338,14 +371,14 @@ final class Invalidator
     }
 
     /** @return list<array{table: TableIdentity, broad: bool, tokens: array<string, true>}> */
-    private function pullInvalidations(string $connection): array
+    private function pullInvalidations(int $id): array
     {
-        $pending = array_values($this->pending->tables[$connection] ?? []);
+        $pending = array_values($this->pending->tables[$id] ?? []);
         unset(
-            $this->pending->tables[$connection],
-            $this->pending->connections[$connection],
-            $this->pending->commitAttempts[$connection],
-            $this->pending->unconditional[$connection],
+            $this->pending->tables[$id],
+            $this->pending->connections[$id],
+            $this->pending->commitAttempts[$id],
+            $this->pending->unconditional[$id],
         );
 
         return $pending;
@@ -358,9 +391,8 @@ final class Invalidator
         bool $invalidating,
     ): void {
         if ($inPhysicalTx) {
-            $connectionName = (string) $connection->getName();
-            $this->rememberPendingConnection($connection, $invalidating);
-            $this->pending->global[$connectionName] = 'transaction_' . $reason;
+            $id = $this->rememberPendingConnection($connection, $invalidating);
+            $this->pending->global[$id] = 'transaction_' . $reason;
 
             return;
         }
@@ -368,13 +400,15 @@ final class Invalidator
         $this->applyGlobal($reason);
     }
 
-    private function rememberPendingConnection(Connection $connection, bool $invalidating): void
+    private function rememberPendingConnection(Connection $connection, bool $invalidating): int
     {
-        $name = (string) $connection->getName();
-        $this->pending->connections[$name] ??= $connection;
+        $id = spl_object_id($connection);
+        $this->pending->connections[$id] = $connection;
         if ($invalidating) {
-            $this->pending->unconditional[$name] = true;
+            $this->pending->unconditional[$id] = true;
         }
+
+        return $id;
     }
 
     private function applyGlobal(string $reason): bool

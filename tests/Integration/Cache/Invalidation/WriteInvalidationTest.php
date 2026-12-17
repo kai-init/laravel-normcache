@@ -548,9 +548,30 @@ final class WriteInvalidationTest extends TestCase
         );
     }
 
+    public function test_insert_get_id_returns_false_without_type_error_when_processor_returns_false(): void
+    {
+        $connection = DB::connection();
+        $processor = new class extends Processor
+        {
+            public function processInsertGetId($query, $sql, $values, $sequence = null)
+            {
+                return false;
+            }
+        };
+        $builder = new QueryBuilder(
+            $connection,
+            $connection->getQueryGrammar(),
+            $processor,
+        );
+        $builder->enableCachingForModel(UuidItem::class, 'uuid_items', 'id', 'string')
+            ->from('uuid_items');
+
+        $this->assertFalse($builder->insertGetId(['name' => 'No auto-increment id']));
+    }
+
     public function test_precise_invalidation_deletes_the_atomically_resolved_current_generation(): void
     {
-        $this->cacheManager()->invalidateTable('testing', 'posts');
+        $this->cacheManager()->invalidate('posts', 'testing');
         RawPost::query()->toBase()->orderBy('id')->get();
         $identity = app(TableIdentityResolver::class)
             ->resolve(DB::connection(), 'posts');

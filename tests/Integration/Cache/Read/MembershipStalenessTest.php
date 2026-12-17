@@ -5,6 +5,7 @@ namespace NormCache\Tests\Integration\Cache\Read;
 use Illuminate\Redis\Events\CommandExecuted;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
+use NormCache\Cache\CacheRuntime;
 use NormCache\Facades\NormCache;
 use NormCache\Planning\TableIdentityResolver;
 use NormCache\Tests\Fixtures\Models\Author;
@@ -91,6 +92,42 @@ final class MembershipStalenessTest extends TestCase
 
         $this->assertSame(1, $rowReads, 'Only the rebuild may bulk-load rows.');
         $this->assertWarmCacheHit($read);
+    }
+
+    public function test_future_epoch_wide_membership_skips_bulk_row_mget_when_it_does_not_match_redis(): void
+    {
+        if (config('database.redis.client') !== 'predis' || in_array(env('REDIS_CLUSTER'), [true, 'true'], true)) {
+            $this->markTestSkipped('Count native MGET calls on the standalone Predis connection.');
+        }
+
+        Author::insert(array_map(
+            static fn(int $id): array => ['id' => $id, 'name' => 'Before'],
+            range(1000000000, 1000000256),
+        ));
+        $read = fn() => Author::orderByDesc('id')->get();
+        $this->assertCount(258, $read());
+        $entryKey = $this->cacheQueryKeysWithField('m')[0] ?? null;
+        $this->assertIsString($entryKey);
+        $raw = (string) $this->cacheStore()->readHashField($entryKey, 'm');
+        $this->writeCacheField($entryKey, 'm', str_replace('"ep":"0"', '"ep":"99"', $raw));
+
+        $redis = Redis::connection('normcache-test');
+        $redis->setEventDispatcher($this->app->make('events'));
+        $rowReads = 0;
+        $redis->listen(static function (CommandExecuted $event) use (&$rowReads): void {
+            if (strtolower($event->command) === 'mget'
+                && str_contains(json_encode($event->parameters, JSON_THROW_ON_ERROR), ':r:g')) {
+                $rowReads++;
+            }
+        });
+        try {
+            $this->assertCount(258, $read());
+        } finally {
+            $redis->unsetEventDispatcher();
+        }
+
+        $this->assertSame(1, $rowReads, 'Mismatched higher-epoch membership must not do an extra bulk row read.');
+        $this->assertSame('0', $this->app->make(CacheRuntime::class)->epoch());
     }
 
     private function warmMembership(): void
