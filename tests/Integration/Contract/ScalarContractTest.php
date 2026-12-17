@@ -2,11 +2,12 @@
 
 namespace NormCache\Tests\Integration\Contract;
 
+use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Support\Facades\DB;
+use NormCache\Tests\Concerns\NativeReadAssertions;
 use NormCache\Tests\Fixtures\Models\Author;
-use NormCache\Tests\Fixtures\Models\Comment;
-use NormCache\Tests\Fixtures\Models\Country;
 use NormCache\Tests\Fixtures\Models\Post;
-use NormCache\Tests\Fixtures\Models\Tag;
+use NormCache\Tests\Integration\Contract\Concerns\CreatesEloquentContractFixtures;
 use NormCache\Tests\TestCase;
 
 /**
@@ -14,35 +15,10 @@ use NormCache\Tests\TestCase;
  * exists, doesntExist, value, pluck) must return identical results on the
  * native path (withoutCache), cold-cache path, and warm-cache path.
  */
-class ScalarContractTest extends TestCase
+final class ScalarContractTest extends TestCase
 {
-    private function fixtures(): array
-    {
-        $country = Country::create(['name' => 'UK']);
-
-        $alice = Author::create(['name' => 'Alice', 'country_id' => $country->id]);
-        $bob = Author::create(['name' => 'Bob',   'country_id' => $country->id]);
-        $carol = Author::create(['name' => 'Carol']);
-
-        $p1 = Post::create(['title' => 'A1', 'author_id' => $alice->id, 'views' => 10, 'published' => true]);
-        $p2 = Post::create(['title' => 'A2', 'author_id' => $alice->id, 'views' => 20, 'published' => false]);
-        $p3 = Post::create(['title' => 'B1', 'author_id' => $bob->id,   'views' => 30, 'published' => true]);
-
-        $php = Tag::create(['name' => 'php']);
-        $laravel = Tag::create(['name' => 'laravel']);
-
-        $alice->tags()->attach([$php->id, $laravel->id]);
-        $bob->tags()->attach($php->id);
-
-        $p1->tags()->attach($php->id);
-
-        $c1 = Comment::create(['body' => 'Great!',   'commentable_type' => Author::class, 'commentable_id' => $alice->id]);
-        $c2 = Comment::create(['body' => 'Nice post', 'commentable_type' => Post::class,  'commentable_id' => $p1->id]);
-
-        return compact('country', 'alice', 'bob', 'carol', 'p1', 'p2', 'p3', 'php', 'laravel', 'c1', 'c2');
-    }
-
-    // count
+    use CreatesEloquentContractFixtures;
+    use NativeReadAssertions;
 
     public function test_count_all(): void
     {
@@ -51,6 +27,7 @@ class ScalarContractTest extends TestCase
             fn() => Author::count(),
             fn() => Author::withoutCache()->count(),
         );
+        $this->assertSame([], $this->cacheKeysMatching(':r:g'));
     }
 
     public function test_count_with_column(): void
@@ -68,6 +45,7 @@ class ScalarContractTest extends TestCase
         $this->contract(
             fn() => Post::where('published', true)->count(),
             fn() => Post::withoutCache()->where('published', true)->count(),
+            mutate: fn() => Post::where('published', true)->update(['published' => false]),
         );
     }
 
@@ -79,7 +57,55 @@ class ScalarContractTest extends TestCase
         );
     }
 
-    public function test_count_with_array_columns_bypasses_scalar_cache(): void
+    public function test_count_reads_uncommitted_changes_and_refreshes_after_commit(): void
+    {
+        Author::create(['name' => 'Before']);
+        $count = fn() => Author::count();
+        $this->assertSame(1, $count());
+        $this->assertWarmCacheHit($count);
+
+        DB::transaction(function () use ($count): void {
+            Author::create(['name' => 'During transaction']);
+            $this->assertSame(2, $count());
+        });
+
+        $this->assertSame(2, $count());
+        $this->assertWarmCacheHit($count);
+    }
+
+    public function test_count_discards_a_fill_if_the_table_changes_during_the_read(): void
+    {
+        Author::create(['name' => 'Before']);
+        $count = fn() => Author::count();
+        $inserted = false;
+        DB::listen(static function (QueryExecuted $event) use (&$inserted): void {
+            if (!$inserted && str_starts_with(strtolower($event->sql), 'select count(')) {
+                $inserted = true;
+                Author::create(['name' => 'After the count']);
+            }
+        });
+
+        $this->assertSame(1, $count());
+        $this->assertTrue($inserted);
+        $this->assertSame([], $this->cacheKeysMatching(':build:'));
+        $this->assertSame(2, $count());
+        $this->assertWarmCacheHit($count);
+    }
+
+    public function test_tag_flush_discards_a_cached_count(): void
+    {
+        Author::create(['name' => 'Author']);
+        $count = fn() => Author::query()->tag('totals')->count();
+        $this->assertSame(1, $count());
+        $this->assertWarmCacheHit($count);
+
+        $this->cacheManager()->flushTag('totals');
+
+        $this->assertColdCacheMiss($count);
+        $this->assertWarmCacheHit($count);
+    }
+
+    public function test_count_with_one_column_in_an_array(): void
     {
         $this->fixtures();
         $this->contract(
@@ -87,8 +113,6 @@ class ScalarContractTest extends TestCase
             fn() => Author::withoutCache()->count(['id']),
         );
     }
-
-    // sum, avg, min, max
 
     public function test_sum(): void
     {
@@ -120,7 +144,7 @@ class ScalarContractTest extends TestCase
     public function test_min(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Post::min('views'),
             fn() => Post::withoutCache()->min('views'),
         );
@@ -129,18 +153,16 @@ class ScalarContractTest extends TestCase
     public function test_max(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Post::max('views'),
             fn() => Post::withoutCache()->max('views'),
         );
     }
 
-    // exists, doesntExist
-
     public function test_exists_true(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::exists(),
             fn() => Author::withoutCache()->exists(),
         );
@@ -148,7 +170,7 @@ class ScalarContractTest extends TestCase
 
     public function test_exists_false(): void
     {
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::where('name', 'nobody')->exists(),
             fn() => Author::withoutCache()->where('name', 'nobody')->exists(),
         );
@@ -156,7 +178,7 @@ class ScalarContractTest extends TestCase
 
     public function test_doesnt_exist_true(): void
     {
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::where('name', 'nobody')->doesntExist(),
             fn() => Author::withoutCache()->where('name', 'nobody')->doesntExist(),
         );
@@ -165,18 +187,16 @@ class ScalarContractTest extends TestCase
     public function test_doesnt_exist_false(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::doesntExist(),
             fn() => Author::withoutCache()->doesntExist(),
         );
     }
 
-    // value, pluck
-
     public function test_value(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::orderBy('name')->value('name'),
             fn() => Author::withoutCache()->orderBy('name')->value('name'),
         );
@@ -186,7 +206,7 @@ class ScalarContractTest extends TestCase
     {
         $this->fixtures();
         // Native Eloquent returns null for an aliased value() projection
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::orderBy('name')->value('name as headline'),
             fn() => Author::withoutCache()->orderBy('name')->value('name as headline'),
         );
@@ -196,7 +216,7 @@ class ScalarContractTest extends TestCase
     public function test_value_with_qualified_alias(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::orderBy('name')->value('authors.name as headline'),
             fn() => Author::withoutCache()->orderBy('name')->value('authors.name as headline'),
         );
@@ -205,7 +225,7 @@ class ScalarContractTest extends TestCase
 
     public function test_value_null_on_empty(): void
     {
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::where('name', 'nobody')->value('name'),
             fn() => Author::withoutCache()->where('name', 'nobody')->value('name'),
         );
@@ -214,7 +234,7 @@ class ScalarContractTest extends TestCase
     public function test_pluck_single_column(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::orderBy('name')->pluck('name'),
             fn() => Author::withoutCache()->orderBy('name')->pluck('name'),
         );
@@ -223,7 +243,7 @@ class ScalarContractTest extends TestCase
     public function test_pluck_keyed(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::orderBy('id')->pluck('name', 'id'),
             fn() => Author::withoutCache()->orderBy('id')->pluck('name', 'id'),
         );
@@ -239,21 +259,9 @@ class ScalarContractTest extends TestCase
         );
     }
 
-    public function test_avg_excludes_null_rows_consistently(): void
-    {
-        $author = Author::create(['name' => 'Avg']);
-        Post::create(['title' => 'P1', 'author_id' => $author->id, 'views' => 10]);
-        Post::create(['title' => 'P2', 'author_id' => $author->id, 'views' => 30]);
-        // 'views' is non-nullable in fixtures but avg on a filtered empty set returns null
-        $this->contract(
-            fn() => Post::where('author_id', $author->id)->avg('views'),
-            fn() => Post::withoutCache()->where('author_id', $author->id)->avg('views'),
-        );
-    }
-
     public function test_min_returns_null_on_empty_set(): void
     {
-        $this->contract(
+        $this->sqlContract(
             fn() => Post::where('author_id', 99999)->min('views'),
             fn() => Post::withoutCache()->where('author_id', 99999)->min('views'),
         );
@@ -261,7 +269,7 @@ class ScalarContractTest extends TestCase
 
     public function test_max_returns_null_on_empty_set(): void
     {
-        $this->contract(
+        $this->sqlContract(
             fn() => Post::where('author_id', 99999)->max('views'),
             fn() => Post::withoutCache()->where('author_id', 99999)->max('views'),
         );
@@ -278,7 +286,7 @@ class ScalarContractTest extends TestCase
     public function test_min_on_nullable_column_ignores_null_rows(): void
     {
         $this->fixtures(); // Alice country_id=1, Bob country_id=1, Carol country_id=null
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::min('country_id'),   // null excluded → 1
             fn() => Author::withoutCache()->min('country_id'),
         );
@@ -287,7 +295,7 @@ class ScalarContractTest extends TestCase
     public function test_max_on_nullable_column_ignores_null_rows(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::max('country_id'),
             fn() => Author::withoutCache()->max('country_id'),
         );

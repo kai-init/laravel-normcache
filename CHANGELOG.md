@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.0.0] — 2026-12-17
+
+### Upgrading from 3.x
+
+**Do not run v3 and v4 side by side.** Keyspaces and payloads are incompatible, and writes on one version do not invalidate the other.
+
+1. Stop traffic, writers, and workers (queues, schedulers, imports).
+2. Deploy v4 everywhere, update calls/events/config, set a new `NORMCACHE_KEY_PREFIX`, and rebuild cached config if used.
+3. Run `php artisan normcache:flush` (advances the v4 epoch without touching old v3 keys), then restart workers and resume traffic.
+
+**Rolling back:** Stop traffic and workers, restore v3, and either set a fresh `NORMCACHE_PREFIX` or clear the old v3 namespace before restarting. Never run `FLUSHDB` on shared Redis.
+
+### Breaking changes
+
+- Only `Cacheable` models are cached. Joins, pivots, subqueries, and raw predicates bypass caching.
+- Manually invalidate direct writes, cascades, and triggers with `NormCache::invalidate()` or `NormCache::invalidateRows()`. Replaces `NormCache::flushModel()` and `$model->flush()`.
+- `NormCache::flushTag($tag)` is now global across models (replaces `flushTag($model, $tag)` and `flushTagAcrossModels($tag)`). `NormCache::flushAll()` and `normcache:flush` are also global — remove old `$model`/`$space` arguments.
+- Renamed `ttl` → `row_ttl`, `NORMCACHE_TTL` → `NORMCACHE_ROW_TTL`, and `NORMCACHE_PREFIX` → `NORMCACHE_KEY_PREFIX`. `building_lock_ttl`, `stampede_wait_ms`, and `stampede_wake_tokens` are now config-only (env vars removed).
+- Event payloads changed: `QueryCacheHit` and `QueryCacheMiss` carry `route`, `queryHash`, `tableHash`, `sql`, `bindings`, and optional `reason`; `QueryBypassed` carries a single `reason`, `sql`, and `bindings`; `CacheInvalidated` carries `tableHash`, `mode`, and `primaryKeyTokens`. `CacheMetricRecorded` was removed.
+
+### Added
+
+- Shared row caching, partial reloads, and result overlays for eligible queries.
+- Runtime kill switch via `normcache:disable` and `normcache:enable`.
+- Connection-level `normcache_scope` and `auto`, `php`, or `igbinary` serialization.
+
+### Changed
+
+- Small result sets fetch ordered IDs and rows in a single Redis call.
+- Completed Laravel migrations automatically flush the cache.
+
+### Fixed
+
+- Cache isolation across database switches and SQLite attachments.
+- Primary-key reads and write invalidation respect replaced query bindings.
+- Joined updates on MySQL/MariaDB invalidate known tables across workers.
+- SQLite replacement conflicts and limited union writes invalidate affected rows.
+- Invalidation after ambiguous writes and recovery from Redis connection failures.
+
+### Removed
+
+- Cache spaces, `dependsOn()`, `dependsOnTables()`, custom `explain()`, internal facade accessors, and model-level cache events.
+- `cooldown`, `fallback`, `fire_retrieved`, and the `--model`/`--space` flush options.
+
+---
+
 ## [3.1.0] — 2026-07-23
 
 ### Added

@@ -1,35 +1,30 @@
-# Laravel Normcache
+# Laravel NormCache
 
-**Normalized, self-invalidating Redis caching for Laravel Eloquent.**
+**Redis-backed query caching for Laravel Eloquent.**
 
 [![Tests](https://github.com/kai-init/laravel-normcache/actions/workflows/tests.yml/badge.svg)](https://github.com/kai-init/laravel-normcache/actions/workflows/tests.yml)
 [![PHPStan](https://img.shields.io/badge/PHPStan-level%205-brightgreen.svg)](phpstan.neon)
-[![Latest Version on Packagist](https://img.shields.io/packagist/v/kai-init/laravel-normcache.svg)](https://packagist.org/packages/kai-init/laravel-normcache)
+[![Packagist](https://img.shields.io/packagist/v/kai-init/laravel-normcache.svg)](https://packagist.org/packages/kai-init/laravel-normcache)
 [![License](https://img.shields.io/github/license/kai-init/laravel-normcache.svg)](LICENSE)
 
-Normcache caches model-query results as ID lists and stores model attributes in versioned model keys. When a model changes, Normcache bumps a version key instead of scanning and deleting every query that may have returned that model.
+Requires PHP 8.2+, Laravel 12 or 13, and Redis 6.0+.
 
-**Requirements:** PHP 8.2+, Laravel 12/13, Redis 6.0+
+## Features
 
-## Table of Contents
+- **Normalized caching** shares model rows across queries.
+- **Partial hits** load only missing rows from the database.
+- **Result overlays** serve eligible warm queries directly from a cached result.
+- **Automatic invalidation** keeps cached results fresh after writes through opted-in models and their builders.
 
-- [Installation](#installation)
-- [What's new in v3](#whats-new-in-v3)
-- [Usage](#usage)
-- [Invalidation](#invalidation)
-- [Cache spaces](#cache-spaces)
-- [Configuration](#configuration)
-- [Bypasses and limitations](#bypasses-and-limitations)
-- [Observability](#observability)
-- [License](#license)
-
-## Installation
+## Install
 
 ```bash
 composer require kai-init/laravel-normcache
 ```
 
-Add `Cacheable` to models you want Normcache to manage:
+Upgrading from 3.x? See [Upgrading from 3.x](CHANGELOG.md#upgrading-from-3x) before deploying.
+
+Add `Cacheable` to each model you want to cache:
 
 ```php
 use Illuminate\Database\Eloquent\Model;
@@ -41,209 +36,70 @@ class Post extends Model
 }
 ```
 
-## What's new in v3
-
-Redis Cluster sharding is now fully atomic within each cache space. Normcache keeps the keys for a cached operation and its valid dependencies in one hash slot, so cache reads, rebuilds, and invalidation coordination remain atomic.
-
-- **Cache spaces:** declare `$normCacheSpaces` on a model and select a declared space with `->space()` when needed.
-- **Space-targeted flushing:** use `NormCache::flushAll('space')` or `php artisan normcache:flush --space=...`.
-- **Named table dependencies:** `dependsOnTables()` works in named spaces and is invalidated with `invalidateTableVersion()`.
-- **Upgrade from 2.4:** run `php artisan normcache:flush` before deploying v3 to clear legacy cache keys.
-
 ## Usage
 
-Normal Eloquent reads are cached automatically for cacheable models:
-
-```php
-Post::where('active', true)->get();
-Post::find(1);
-Post::paginate(20);
-```
-
-Use `withoutCache()` or `ttl()` per query:
-
-```php
-Post::withoutCache()->get();
-Post::where('active', true)->ttl(600)->get();
-```
-
-### Cross-table queries
-
-Simple `whereHas` / `whereDoesntHave` constraints on cacheable relations and plain string joins with an explicit root-table projection are inferred automatically:
-
-```php
-Author::whereHas('posts', fn($q) => $q->where('published', true))->get();
-```
-
-For other cross-table reads, declare dependencies explicitly:
-
-```php
-Author::query()->dependsOn([Post::class])->get();
-
-Author::join('legacy_stats', 'legacy_stats.author_id', '=', 'authors.id')
-    ->select('authors.*')
-    ->dependsOnTables(['legacy_stats'])
-    ->get();
-```
-
-`dependsOnTables()` declares a read dependency only. If that table is changed outside Eloquent, call `NormCache::invalidateTableVersion($connection, $table)` after the write.
-
-### Aggregates and relationships
-
-`count`, `exists`, `value`, `pluck`, `sum`, `avg`, `min`, `max`, pagination totals, and `withCount` / `withSum` / `withAvg` / `withMin` / `withMax` / `withExists` are cached when their dependencies are safe.
-
-Eager-loaded `BelongsTo`, `BelongsToMany`, `MorphTo`, `MorphToMany`, `MorphedByMany`, `HasManyThrough`, and `HasOneThrough` relations are cached. `attach`, `detach`, `sync`, and `updateExistingPivot` invalidate the relevant pivot cache.
-
-## Invalidation
-
-Eloquent writes on cacheable models invalidate automatically. For manual invalidation:
+Use Eloquent as usual. Set a TTL (seconds), group queries by tag, or bypass the cache when needed:
 
 ```php
 use NormCache\Facades\NormCache;
 
-NormCache::flushModel(Post::class);
-NormCache::flushAll();
-NormCache::flushAll('content');
+Post::find(1);
+Post::where('published', true)->get();
+Post::query()->ttl(600)->get();
+Post::query()->tag('homepage')->get();
+Post::query()->withoutCache()->get();
+
+NormCache::flushTag('homepage');
+NormCache::withoutCache(fn () => Post::with('comments')->get());
 ```
 
-```bash
-php artisan normcache:flush --model="App\Models\Post"
-php artisan normcache:flush
-php artisan normcache:flush --space=content
-```
+`NormCache::withoutCache()` also bypasses caching for eager loads. Writes still invalidate cached data.
 
-If you mutate cacheable tables outside Eloquent, flush the affected model or table version yourself:
+## Invalidation
+
+**Invalidate tables changed outside `Cacheable` models**, including `DB::table()`, raw SQL, imports, non-`Cacheable` models, cascades, and triggers. Flushing a tag leaves shared rows cached.
+
+Call these after commit, or inside a Laravel transaction where NormCache queues them until the outer commit (on connections without an event dispatcher, in-transaction calls return `false` — call them after commit instead).
 
 ```php
-DB::table('posts')->update(['published' => true]);
-NormCache::flushModel(Post::class);
+NormCache::invalidateRows(Post::class, [42, 91]);      // Known integer IDs
+NormCache::invalidate(Post::class);                    // Unknown IDs or string keys
+NormCache::invalidate([Post::class, Comment::class]);  // Multiple tables
+NormCache::flushAll();                                 // Unknown tables
 ```
 
-Tags can group query entries for manual flushing:
-
-```php
-Author::whereHas('posts')
-    ->dependsOn([Post::class])
-    ->tag('homepage')
-    ->get();
-
-NormCache::flushTag(Author::class, 'homepage');
-NormCache::flushTagAcrossModels('homepage');
-```
-
-## Cache spaces
-
-Cache spaces are Normcache's Redis Cluster sharding boundary. Each space has a Redis hash tag, so a cached operation stays within one Cluster slot.
-
-Models without a declaration use the default space (`{nc}`). Declare named spaces with `$normCacheSpaces`:
-
-```php
-use Illuminate\Database\Eloquent\Model;
-use NormCache\Traits\Cacheable;
-
-class Post extends Model
-{
-    use Cacheable;
-
-    protected static array $normCacheSpaces = ['content'];
-}
-```
-
-How space resolution works:
-
-- If no `space()` is selected, a model uses its first declared space as its home space.
-- `Post::query()->space('content')` explicitly selects a space.
-- `space()` must select a space declared by the model, otherwise Normcache throws an `InvalidArgumentException`.
-- A model may declare multiple spaces, up to `spaces.max_per_model`.
-- Writes bump the model version in every declared space.
-
-Dependencies must belong to the active space:
-
-```php
-class Author extends Model
-{
-    use Cacheable;
-
-    protected static array $normCacheSpaces = ['content'];
-}
-
-Post::query()
-    ->space('content')
-    ->dependsOn([Author::class])
-    ->get();
-```
-
-If a model dependency is not valid in the active space, Normcache bypasses the cache by default. Set `spaces.cross_space_behavior` to `throw` to fail loudly during development. Raw table dependencies from `dependsOnTables()` can be used in any active space and are invalidated with `invalidateTableVersion()`.
-
-Configure placement when you need to control Redis Cluster hash tags:
-
-```php
-'spaces' => [
-    'max_per_model' => 16,
-    'cross_space_behavior' => env('NORMCACHE_CROSS_SPACE_BEHAVIOR', 'bypass'),
-    'placement' => [
-        'catalog' => ['hash_tag' => 'nc:catalog'],
-    ],
-],
-```
+If a primary key changes, include both the old and new IDs.
 
 ## Configuration
 
-Publish `config/normcache.php` if you need to customize runtime behavior:
+NormCache uses Laravel's `cache` Redis connection by default. See [config/normcache.php](config/normcache.php) or publish it with `php artisan vendor:publish --tag=normcache-config`.
 
-```bash
-php artisan vendor:publish --tag=normcache-config
-```
+For a local Debugbar panel with timings and cache activity, run `composer require --dev fruitcake/laravel-debugbar` and set `NORMCACHE_DEBUGBAR=true`.
 
-Common options:
+<details>
+<summary><strong>Which queries are cached?</strong></summary>
 
-| Option                 | Purpose                                                         |
-| ---------------------- | --------------------------------------------------------------- |
-| `connection`           | Redis connection name. Default: `cache`.                        |
-| `enabled`              | Master on/off switch.                                           |
-| `ttl`                  | Model attribute key lifetime.                                   |
-| `query_ttl`            | Query/result/pivot/through key lifetime.                        |
-| `key_prefix`           | Prefix for all Normcache Redis keys.                            |
-| `cooldown`             | Debounce version bumps for write-heavy models.                  |
-| `building_lock_ttl`    | Cache rebuild lock lifetime.                                    |
-| `stampede_wait_ms`     | How long waiters block for a rebuild wake signal.               |
-| `stampede_wake_tokens` | Number of waiters to wake after a rebuild.                      |
-| `fallback`             | Fail open to the database on Redis errors when `true`.          |
-| `events`               | Dispatch hit/miss/bypass, metric, and invalidation events.      |
-| `fire_retrieved`       | Fire Eloquent `retrieved` for cached models when `true`.        |
-| `debugbar`             | Enable Laravel Debugbar integration when installed.             |
-| `spaces.*`             | Cache-space limits, cross-space policy, and hash-tag placement. |
+NormCache caches full rows from a single table and simple `count()`, `sum()`, and `avg()` queries. Models sharing a table must use the same single-column primary key and key type.
 
-## Bypasses and limitations
+**Automatically bypassed:** partial column selects, joins, subqueries, grouped aggregates, raw predicates/ordering, reads inside Laravel transactions, locking reads, `useWritePdo()`, and explicit replica connections (such as `mysql::read`).
 
-Normcache bypasses caching for unsafe reads rather than risking stale or incorrect data.
+**Use `NormCache::withoutCache()` for:** database views, direct PDO transactions, and queries depending on time, randomness, session state, or row-level security.
 
-Always bypassed:
+</details>
 
-- pessimistic locks (`lockForUpdate`, `sharedLock`)
-- reads forced to the write connection with `useWritePdo()`
-- reads inside a database transaction
-- `DB::table(...)`, `DB::select()`, and raw SQL
+<details>
+<summary><strong>Production setup and recovery</strong></summary>
 
-Usually require `dependsOn()` or `dependsOnTables()`:
+- **Connections:** Keyed by connection name by default. Set the same `normcache_scope` for connections to the same physical database, distinct scopes for separate servers sharing names, and an explicit scope for unnamed connections.
+- **Schemas:** On PostgreSQL, qualify `schema.table` if `search_path` has multiple schemas or `$user`. On SQL Server, set `schema` if not `dbo`.
+- **SQLite:** Qualify `schema.table` for attached databases. Temporary and in-memory tables bypass caching automatically.
+- **Long-running workers:** Active workers observe global flushes and runtime switches within `epoch_refresh_seconds` (default `5`; `0` disables periodic refresh). Table and row invalidations take effect immediately.
+- **Redis:** Set `maxmemory` with a `volatile-*` eviction policy to protect version counters. Set `NORMCACHE_SERIALIZER=php` if only some servers have `igbinary`.
+- **Outages:** Reads fall back to SQL when Redis is down. After recovery, run `php artisan normcache:flush` — or `php artisan normcache:enable` if an invalidation failure disabled caching.
+- **Schema changes:** Completed Laravel migrations flush the cache automatically. After manual schema changes, partial migrations, or schema-only restores, run `php artisan normcache:flush` and restart workers before resuming traffic.
 
-- manual `whereExists`
-- raw predicates
-- nested relation constraints
-- expression joins
-- `GROUP BY`, `DISTINCT`, and calculated columns
-
-Other limitations:
-
-- Models should use standard single-column primary keys.
-- Writes outside Eloquent are invisible unless you manually flush or invalidate.
-- Packages that replace Eloquent builders, relation classes, or hydration behavior may bypass parts of Normcache.
-- Normcache caches model connection/table metadata. Call `NormCache\Support\CacheKeyBuilder::reset()` after switching tenants dynamically.
-
-## Observability
-
-When events are enabled, Normcache dispatches cache hit, miss, bypass, metric, and invalidation events. When `fruitcake/laravel-debugbar` is installed and `normcache.debugbar` is enabled, cache hits, misses, bypasses, and model fetches appear in Debugbar.
+</details>
 
 ## License
 
-MIT
+[MIT](LICENSE)
