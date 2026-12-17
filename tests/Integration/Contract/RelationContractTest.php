@@ -4,46 +4,22 @@ namespace NormCache\Tests\Integration\Contract;
 
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\Facades\DB;
+use NormCache\Tests\Concerns\NativeReadAssertions;
 use NormCache\Tests\Fixtures\Models\Author;
 use NormCache\Tests\Fixtures\Models\Comment;
 use NormCache\Tests\Fixtures\Models\Country;
 use NormCache\Tests\Fixtures\Models\Post;
-use NormCache\Tests\Fixtures\Models\Tag;
+use NormCache\Tests\Integration\Contract\Concerns\CreatesEloquentContractFixtures;
 use NormCache\Tests\TestCase;
 
 /**
  * Contract tests: eager loading operations must return identical results on
  * the native path (withoutCache), cold-cache path, and warm-cache path.
  */
-class RelationContractTest extends TestCase
+final class RelationContractTest extends TestCase
 {
-    private function fixtures(): array
-    {
-        $country = Country::create(['name' => 'UK']);
-
-        $alice = Author::create(['name' => 'Alice', 'country_id' => $country->id]);
-        $bob = Author::create(['name' => 'Bob',   'country_id' => $country->id]);
-        $carol = Author::create(['name' => 'Carol']);
-
-        $p1 = Post::create(['title' => 'A1', 'author_id' => $alice->id, 'views' => 10, 'published' => true]);
-        $p2 = Post::create(['title' => 'A2', 'author_id' => $alice->id, 'views' => 20, 'published' => false]);
-        $p3 = Post::create(['title' => 'B1', 'author_id' => $bob->id,   'views' => 30, 'published' => true]);
-
-        $php = Tag::create(['name' => 'php']);
-        $laravel = Tag::create(['name' => 'laravel']);
-
-        $alice->tags()->attach([$php->id, $laravel->id]);
-        $bob->tags()->attach($php->id);
-
-        $p1->tags()->attach($php->id);
-
-        $c1 = Comment::create(['body' => 'Great!',   'commentable_type' => Author::class, 'commentable_id' => $alice->id]);
-        $c2 = Comment::create(['body' => 'Nice post', 'commentable_type' => Post::class,  'commentable_id' => $p1->id]);
-
-        return compact('country', 'alice', 'bob', 'carol', 'p1', 'p2', 'p3', 'php', 'laravel', 'c1', 'c2');
-    }
-
-    // Eager loading
+    use CreatesEloquentContractFixtures;
+    use NativeReadAssertions;
 
     public function test_with_has_many(): void
     {
@@ -61,6 +37,7 @@ class RelationContractTest extends TestCase
         $this->contract(
             fn() => Author::with('firstPost')->orderBy('name')->get(),
             fn() => Author::withoutCache()->with('firstPost')->orderBy('name')->get(),
+            expectNoStrayQueries: true,
         );
     }
 
@@ -70,13 +47,14 @@ class RelationContractTest extends TestCase
         $this->contract(
             fn() => Post::with('author')->orderBy('title')->get(),
             fn() => Post::withoutCache()->with('author')->orderBy('title')->get(),
+            expectNoStrayQueries: true,
         );
     }
 
     public function test_with_belongs_to_computed_select_matches_native(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Post::with([
                 'author' => fn($query) => $query->selectRaw('id, upper(name) as upper_name'),
             ])->orderBy('title')->get(),
@@ -89,7 +67,7 @@ class RelationContractTest extends TestCase
     public function test_with_belongs_to_many(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::with('tags')->orderBy('name')->get(),
             fn() => Author::withoutCache()->with('tags')->orderBy('name')->get(),
         );
@@ -101,6 +79,7 @@ class RelationContractTest extends TestCase
         $this->contract(
             fn() => Author::with('comments')->orderBy('name')->get(),
             fn() => Author::withoutCache()->with('comments')->orderBy('name')->get(),
+            expectNoStrayQueries: true,
         );
     }
 
@@ -110,13 +89,14 @@ class RelationContractTest extends TestCase
         $this->contract(
             fn() => Post::with('latestComment')->orderBy('title')->get(),
             fn() => Post::withoutCache()->with('latestComment')->orderBy('title')->get(),
+            expectNoStrayQueries: true,
         );
     }
 
     public function test_with_morph_to_many(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Post::with('tags')->orderBy('title')->get(),
             fn() => Post::withoutCache()->with('tags')->orderBy('title')->get(),
         );
@@ -125,7 +105,7 @@ class RelationContractTest extends TestCase
     public function test_with_has_many_through(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Country::with('posts')->first(),
             fn() => Country::withoutCache()->with('posts')->first(),
         );
@@ -134,7 +114,7 @@ class RelationContractTest extends TestCase
     public function test_with_has_one_through(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Country::with('firstPost')->first(),
             fn() => Country::withoutCache()->with('firstPost')->first(),
         );
@@ -146,6 +126,7 @@ class RelationContractTest extends TestCase
         $this->contract(
             fn() => Comment::with('commentable')->orderBy('id')->get(),
             fn() => Comment::withoutCache()->with('commentable')->orderBy('id')->get(),
+            expectNoStrayQueries: true,
         );
     }
 
@@ -162,6 +143,7 @@ class RelationContractTest extends TestCase
             $this->contract(
                 fn() => Comment::with('commentable')->orderBy('id')->get(),
                 fn() => Comment::withoutCache()->with('commentable')->orderBy('id')->get(),
+                expectNoStrayQueries: true,
             );
         } finally {
             Relation::morphMap([], false);
@@ -174,6 +156,7 @@ class RelationContractTest extends TestCase
         $this->contract(
             fn() => Author::where('id', $carol->id)->with('country')->first(),
             fn() => Author::withoutCache()->where('id', $carol->id)->with('country')->first(),
+            expectNoStrayQueries: true,
         );
     }
 
@@ -183,16 +166,16 @@ class RelationContractTest extends TestCase
         $this->contract(
             fn() => Author::with(['posts' => fn($q) => $q->where('published', true)])->orderBy('name')->get(),
             fn() => Author::withoutCache()->with(['posts' => fn($q) => $q->where('published', true)])->orderBy('name')->get(),
+            expectNoStrayQueries: true,
         );
     }
 
     public function test_with_nested_eager_load(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Post::with('author.tags')->orderBy('title')->get(),
             fn() => Post::withoutCache()->with('author.tags')->orderBy('title')->get(),
-            expectNoStrayQueries: true,
         );
     }
 
@@ -202,13 +185,14 @@ class RelationContractTest extends TestCase
         $this->contract(
             fn() => Author::with(['posts' => ['comments']])->orderBy('name')->get(),
             fn() => Author::withoutCache()->with(['posts' => ['comments']])->orderBy('name')->get(),
+            expectNoStrayQueries: true,
         );
     }
 
     public function test_with_colon_notation_column_selection(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::with(['posts:id,title,author_id'])->orderBy('name')->get(),
             fn() => Author::withoutCache()->with(['posts:id,title,author_id'])->orderBy('name')->get(),
         );
@@ -216,17 +200,22 @@ class RelationContractTest extends TestCase
 
     public function test_with_has_many_limit_constraint(): void
     {
-        $this->fixtures();
-        $this->contract(
+        ['p1' => $p1] = $this->fixtures();
+        $this->sqlContract(
             fn() => Author::with(['posts' => fn($q) => $q->orderBy('title')->limit(1)])->orderBy('name')->get(),
             fn() => Author::withoutCache()->with(['posts' => fn($q) => $q->orderBy('title')->limit(1)])->orderBy('name')->get(),
+        );
+
+        $this->assertArrayNotHasKey(
+            'laravel_row',
+            Post::query()->findOrFail($p1->getKey())->getAttributes(),
         );
     }
 
     public function test_with_belongs_to_many_limit_in_eager_load(): void
     {
         $this->fixtures(); // Alice has 2 tags (php, laravel), Bob has 1
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::with(['tags' => fn($q) => $q->orderBy('name')->limit(1)])->orderBy('name')->get(),
             fn() => Author::withoutCache()->with(['tags' => fn($q) => $q->orderBy('name')->limit(1)])->orderBy('name')->get(),
         );
@@ -235,7 +224,7 @@ class RelationContractTest extends TestCase
     public function test_with_has_many_through_limit_in_eager_load(): void
     {
         $this->fixtures(); // Country UK has 3 posts
-        $this->contract(
+        $this->sqlContract(
             fn() => Country::with(['posts' => fn($q) => $q->orderBy('title')->limit(2)])->first(),
             fn() => Country::withoutCache()->with(['posts' => fn($q) => $q->orderBy('title')->limit(2)])->first(),
         );
@@ -249,15 +238,16 @@ class RelationContractTest extends TestCase
         $this->contract(
             fn() => Author::with(['posts' => fn($q) => $q->withTrashed()->orderBy('title')])->orderBy('name')->get(),
             fn() => Author::withoutCache()->with(['posts' => fn($q) => $q->withTrashed()->orderBy('title')])->orderBy('name')->get(),
+            expectNoStrayQueries: true,
         );
     }
 
     public function test_with_constrained_load_with_count_inside_closure(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::with(['posts' => fn($q) => $q->withCount('comments')])->orderBy('name')->get(),
-            fn() => Author::withoutCache()->with(['posts' => fn($q) => $q->withoutAggregateCache()->withCount('comments')])->orderBy('name')->get(),
+            fn() => Author::withoutCache()->with(['posts' => fn($q) => $q->withCount('comments')])->orderBy('name')->get(),
         );
     }
 
@@ -265,21 +255,50 @@ class RelationContractTest extends TestCase
     {
         $this->fixtures(); // Alice: A1(views=10), A2(views=20); Bob: B1(views=30)
 
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::with('latestPost')->orderBy('name')->get(),
             fn() => Author::withoutCache()->with('latestPost')->orderBy('name')->get(),
-            expectNoStrayQueries: true,
         );
+    }
+
+    public function test_with_has_one_of_many_latest_reads_the_join_after_related_table_changes(): void
+    {
+        ['alice' => $alice] = $this->fixtures();
+        $query = fn() => Author::with('latestPost')->findOrFail($alice->id);
+
+        $this->assertSame('A2', $query()->latestPost?->title);
+        $this->assertSame('A2', $query()->latestPost?->title);
+
+        Post::create([
+            'title' => 'A3',
+            'author_id' => $alice->id,
+            'views' => 40,
+            'published' => true,
+        ]);
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+
+        try {
+            $this->assertSame('A3', $query()->latestPost?->title);
+            $this->assertCount(1, DB::getQueryLog());
+
+            DB::flushQueryLog();
+
+            $this->assertSame('A3', $query()->latestPost?->title);
+            $this->assertCount(1, DB::getQueryLog());
+        } finally {
+            DB::disableQueryLog();
+        }
     }
 
     public function test_with_has_one_through_of_many_latest(): void
     {
         $this->fixtures(); // UK: latest post is B1 through Bob
 
-        $this->contract(
+        $this->sqlContract(
             fn() => Country::with('latestPost')->orderBy('name')->get(),
             fn() => Country::withoutCache()->with('latestPost')->orderBy('name')->get(),
-            expectNoStrayQueries: true,
         );
     }
 
@@ -287,14 +306,11 @@ class RelationContractTest extends TestCase
     {
         $this->fixtures(); // Alice: mostViewed=A2(20), Bob: mostViewed=B1(30), Carol: null
 
-        $this->contract(
+        $this->sqlContract(
             fn() => Author::with('mostViewedPost')->orderBy('name')->get(),
             fn() => Author::withoutCache()->with('mostViewedPost')->orderBy('name')->get(),
-            expectNoStrayQueries: true,
         );
     }
-
-    // Collection loading (load, loadMissing, loadCount, loadSum, loadMax, loadMin)
 
     public function test_load_on_collection_returns_same_relations(): void
     {
@@ -308,7 +324,7 @@ class RelationContractTest extends TestCase
     public function test_load_count_on_collection_returns_same_aggregate(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => tap(Author::orderBy('name')->get(), fn($c) => $c->loadCount('posts')),
             fn() => tap(Author::withoutCache()->orderBy('name')->get(), fn($c) => $c->loadCount('posts')),
         );
@@ -317,7 +333,7 @@ class RelationContractTest extends TestCase
     public function test_load_sum_on_collection_returns_same_aggregate(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => tap(Author::orderBy('name')->get(), fn($c) => $c->loadSum('posts', 'views')),
             fn() => tap(Author::withoutCache()->orderBy('name')->get(), fn($c) => $c->loadSum('posts', 'views')),
         );
@@ -344,7 +360,7 @@ class RelationContractTest extends TestCase
     public function test_load_count_multiple_relations_simultaneously(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => tap(Author::orderBy('name')->get(), fn($c) => $c->loadCount(['posts', 'comments'])),
             fn() => tap(Author::withoutCache()->orderBy('name')->get(), fn($c) => $c->loadCount(['posts', 'comments'])),
         );
@@ -355,7 +371,7 @@ class RelationContractTest extends TestCase
         ['p1' => $p1] = $this->fixtures();
         $p1->delete(); // soft-delete one of Alice's posts
 
-        $this->contract(
+        $this->sqlContract(
             fn() => tap(Author::orderBy('name')->get(), fn($c) => $c->loadCount('posts')),
             fn() => tap(Author::withoutCache()->orderBy('name')->get(), fn($c) => $c->loadCount('posts')),
         );
@@ -364,7 +380,7 @@ class RelationContractTest extends TestCase
     public function test_load_max_on_collection(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => tap(Author::orderBy('name')->get(), fn($c) => $c->loadMax('posts', 'views')),
             fn() => tap(Author::withoutCache()->orderBy('name')->get(), fn($c) => $c->loadMax('posts', 'views')),
         );
@@ -373,55 +389,41 @@ class RelationContractTest extends TestCase
     public function test_load_min_on_collection(): void
     {
         $this->fixtures();
-        $this->contract(
+        $this->sqlContract(
             fn() => tap(Author::orderBy('name')->get(), fn($c) => $c->loadMin('posts', 'views')),
             fn() => tap(Author::withoutCache()->orderBy('name')->get(), fn($c) => $c->loadMin('posts', 'views')),
         );
     }
 
-    // Complex relation queries with raw expressions and custom selects
-
-    private function rawExpressionFixtures(): void
+    public function test_pivot_orderby_raw_with_different_bindings_returns_distinct_results(): void
     {
-        $country = Country::create(['name' => 'USA']);
+        ['alice' => $alice] = $this->fixtures();
+        $phpFirst = fn() => $alice->tags()
+            ->orderByRaw('CASE WHEN tags.name = ? THEN 0 ELSE 1 END', ['php'])
+            ->get()
+            ->pluck('name')
+            ->all();
+        $phpNative = fn() => $alice->tags()
+            ->withoutCache()
+            ->orderByRaw('CASE WHEN tags.name = ? THEN 0 ELSE 1 END', ['php'])
+            ->get()
+            ->pluck('name')
+            ->all();
+        $laravelFirst = fn() => $alice->tags()
+            ->orderByRaw('CASE WHEN tags.name = ? THEN 0 ELSE 1 END', ['laravel'])
+            ->get()
+            ->pluck('name')
+            ->all();
+        $laravelNative = fn() => $alice->tags()
+            ->withoutCache()
+            ->orderByRaw('CASE WHEN tags.name = ? THEN 0 ELSE 1 END', ['laravel'])
+            ->get()
+            ->pluck('name')
+            ->all();
 
-        $author = Author::create(['name' => 'John', 'country_id' => $country->id]);
-
-        Post::create(['title' => 'P1', 'author_id' => $author->id, 'views' => 10]);
-        Post::create(['title' => 'P2', 'author_id' => $author->id, 'views' => 20]);
-
-        $fiction = Tag::create(['name' => 'fiction']);
-        $science = Tag::create(['name' => 'science']);
-
-        $author->tags()->attach([$fiction->id, $science->id]);
-    }
-
-    public function test_belongs_to_many_with_where_raw(): void
-    {
-        $this->rawExpressionFixtures();
-
-        $query = fn() => Author::with(['tags' => fn($q) => $q->whereRaw('LOWER(name) = ?', ['fiction'])])->get();
-        $nativeQuery = fn() => Author::withoutCache()->with(['tags' => fn($q) => $q->whereRaw('LOWER(name) = ?', ['fiction'])])->get();
-
-        $this->contract($query, $nativeQuery);
-    }
-
-    public function test_has_many_through_with_custom_select_raw(): void
-    {
-        $this->rawExpressionFixtures();
-
-        $query = fn() => Country::with(['posts' => fn($q) => $q->select('posts.*', DB::raw('posts.id * 2 as doubled_id'))])->get();
-        $nativeQuery = fn() => Country::withoutCache()->with(['posts' => fn($q) => $q->select('posts.*', DB::raw('posts.id * 2 as doubled_id'))])->get();
-
-        $this->contract($query, $nativeQuery);
-
-        // Also verify the custom attribute is present and correct
-        $warm = $query();
-        $this->assertCount(1, $warm);
-        $posts = $warm->first()->posts;
-        $this->assertCount(2, $posts);
-        foreach ($posts as $post) {
-            $this->assertEquals($post->id * 2, $post->doubled_id);
-        }
+        $this->sqlContract($phpFirst, $phpNative);
+        $this->sqlContract($laravelFirst, $laravelNative);
+        $this->assertSame(['php', 'laravel'], $phpFirst());
+        $this->assertSame(['laravel', 'php'], $laravelFirst());
     }
 }

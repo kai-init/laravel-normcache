@@ -2,20 +2,21 @@
 
 namespace NormCache\Tests\Integration\Contract;
 
+use NormCache\Tests\Concerns\NativeReadAssertions;
 use NormCache\Tests\Fixtures\Models\Author;
 use NormCache\Tests\Fixtures\Models\Post;
 use NormCache\Tests\Fixtures\Models\Tag;
 use NormCache\Tests\TestCase;
 
 /**
- * Contract tests for CachesPivotRelation::hydratePivotRelation(), which builds the
- * first pivot model the normal way and clones it for every subsequent row instead of
- * calling newExistingPivot() per row. These exercise batches large enough to hit the
- * clone path (not just the first-row template) and guard against the clone leaking
- * one row's pivot data into another.
+ * Contract tests for pivot payloads captured on graph edges. These exercise batches
+ * large enough to ensure a pivot payload is reconstructed independently for every
+ * related model, without leaking one row's data into another.
  */
-class PivotHydrationContractTest extends TestCase
+final class PivotHydrationContractTest extends TestCase
 {
+    use NativeReadAssertions;
+
     public function test_belongs_to_many_pivot_hydration_matches_native_across_many_rows(): void
     {
         $author = Author::create(['name' => 'Alice']);
@@ -28,7 +29,7 @@ class PivotHydrationContractTest extends TestCase
         $query = fn() => Author::with(['tags' => fn($q) => $q->withPivot('notes')])->get();
         $native = fn() => Author::withoutCache()->with(['tags' => fn($q) => $q->withPivot('notes')])->get();
 
-        $this->contract($query, $native);
+        $this->sqlContract($query, $native);
 
         // Guard against the clone-per-row optimization leaking row 1's pivot data into rows 2..N.
         $warm = $query()->first()->tags->sortBy('id')->values();
@@ -53,7 +54,7 @@ class PivotHydrationContractTest extends TestCase
         $query = fn() => Post::with('tags')->get();
         $native = fn() => Post::withoutCache()->with('tags')->get();
 
-        $this->contract($query, $native);
+        $this->sqlContract($query, $native);
 
         $warm = $query()->first()->tags->sortBy('id')->values();
         $this->assertSame($tags->pluck('id')->sort()->values()->all(), $warm->pluck('id')->all());
@@ -72,11 +73,28 @@ class PivotHydrationContractTest extends TestCase
             $author->tags()->attach($tag->id, ['notes' => "note-{$i}"]);
         }
 
-        // Relation calls with explicit dependencies bypass the pivot cache entirely,
-        // forcing every call through the live hydratePivotRelation() path (no cache hit).
-        $query = fn() => $author->tags()->dependsOn([Post::class])->withPivot('notes')->get();
+        $query = fn() => $author->tags()->withPivot('notes')->get();
         $native = fn() => $author->tags()->withoutCache()->withPivot('notes')->get();
 
-        $this->contract($query, $native);
+        $this->sqlContract($query, $native);
+    }
+
+    public function test_pivot_mutations_remain_visible_and_never_pollute_shared_rows(): void
+    {
+        $author = Author::create(['name' => 'Alice']);
+        $tag = Tag::create(['name' => 'First']);
+        $other = Tag::create(['name' => 'Other']);
+        $read = fn() => $author->tags()->withPivot('notes')->get();
+        Tag::findOrFail($tag->id);
+        $this->assertTrue($read()->isEmpty());
+        $author->tags()->attach($tag, ['notes' => 'A']);
+        $this->assertSame('A', $read()->first()->pivot->notes);
+        $author->tags()->updateExistingPivot($tag, ['notes' => 'B']);
+        $this->assertSame('B', $read()->first()->pivot->notes);
+        $this->assertFalse(Tag::findOrFail($tag->id)->relationLoaded('pivot'));
+        $author->tags()->sync([$other->id]);
+        $this->assertSame([$other->id], $read()->modelKeys());
+        $author->tags()->detach($other);
+        $this->assertTrue($read()->isEmpty());
     }
 }

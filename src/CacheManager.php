@@ -2,136 +2,215 @@
 
 namespace NormCache;
 
-use NormCache\Cache\Invalidator;
-use NormCache\Cache\ModelCache;
-use NormCache\Cache\ModelIndexCache;
-use NormCache\Cache\RelationIndexCache;
-use NormCache\Cache\ResultCache;
-use NormCache\Cache\VersionStore;
-use NormCache\Spaces\CacheSpaceResolver;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\DB;
+use NormCache\Cache\CacheRuntime;
+use NormCache\Planning\TableIdentityResolver;
 use NormCache\Support\CacheKeyBuilder;
+use NormCache\Support\QueryIdentity;
 use NormCache\Support\RedisStore;
-use NormCache\Traits\HandlesInvalidation;
 use NormCache\Values\CacheConfig;
-use NormCache\Values\CacheSpace;
+use NormCache\Values\PrimaryKeyMetadata;
+use NormCache\Values\TableIdentity;
 
-class CacheManager
+final readonly class CacheManager
 {
-    use HandlesInvalidation;
-
     public function __construct(
-        private readonly ModelIndexCache $modelIndexes,
-        private readonly ResultCache $resultCache,
-        private readonly RelationIndexCache $relationIndexes,
-        private readonly ModelCache $modelCache,
-        private readonly VersionStore $versions,
-        private readonly Invalidator $invalidation,
-        private readonly RedisStore $store,
-        private readonly CacheKeyBuilder $keys,
-        private readonly CacheConfig $config,
-        private readonly CacheSpaceResolver $spaceResolver,
+        private CacheConfig $config,
+        private CacheRuntime $runtime,
+        private RedisStore $store,
+        private CacheKeyBuilder $keys,
+        private Invalidator $invalidator,
+        private TableIdentityResolver $tables,
+        private QueryIdentity $identity,
     ) {}
 
-    public function modelIndexes(): ModelIndexCache
+    /**
+     * @param  Model|class-string<Model>|string|list<Model|class-string<Model>|string>  $targets
+     */
+    public function invalidate(Model|string|array $targets, ?string $connection = null): bool
     {
-        return $this->modelIndexes;
-    }
+        $identities = [];
+        $success = true;
 
-    public function resultCache(): ResultCache
-    {
-        return $this->resultCache;
-    }
+        foreach (Arr::wrap($targets) as $target) {
+            $identity = $this->invalidationIdentity($target, $connection);
 
-    public function relationIndexes(): RelationIndexCache
-    {
-        return $this->relationIndexes;
-    }
+            if ($identity === null) {
+                $success = false;
 
-    public function modelCache(): ModelCache
-    {
-        return $this->modelCache;
-    }
+                continue;
+            }
 
-    public function versionStore(): VersionStore
-    {
-        return $this->versions;
-    }
-
-    public function invalidator(): Invalidator
-    {
-        return $this->invalidation;
-    }
-
-    public function config(): CacheConfig
-    {
-        return $this->config;
-    }
-
-    public function isEnabled(): bool
-    {
-        return $this->config->enabled;
-    }
-
-    public function isFallbackEnabled(): bool
-    {
-        return $this->config->fallbackEnabled;
-    }
-
-    public function isEventsEnabled(): bool
-    {
-        return $this->config->dispatchEvents;
-    }
-
-    public function enable(): void
-    {
-        $this->config->enabled = true;
-    }
-
-    public function disable(): void
-    {
-        $this->config->enabled = false;
-    }
-
-    public function store(): RedisStore
-    {
-        return $this->store;
-    }
-
-    public function keys(): CacheKeyBuilder
-    {
-        return $this->keys;
-    }
-
-    public function spaceFor(string $modelClass, ?string $explicitSpace = null): CacheSpace
-    {
-        return $this->spaceResolver->resolve($modelClass, $explicitSpace);
-    }
-
-    public function withSpace(?CacheSpace $space, callable $callback): mixed
-    {
-        if ($space === null) {
-            return $this->keys->withSpace(null, $callback);
+            $identities[] = $identity;
         }
 
-        $active = $this->keys->activeSpace();
-
-        return $active !== null && $active->name === $space->name
-            ? $callback()
-            : $this->keys->withSpace($space, $callback);
+        return $this->invalidator->invalidateTables($identities) && $success;
     }
 
-    public function withSpaceForModel(string $modelClass, ?string $explicitSpace, callable $callback): mixed
+    /**
+     * @param  Model|class-string<Model>  $model
+     * @param  list<int|string>  $ids
+     */
+    public function invalidateRows(Model|string $model, array $ids, ?string $connection = null): bool
     {
-        return $this->withSpace($this->spaceFor($modelClass, $explicitSpace), $callback);
+        if ($ids === []) {
+            return true;
+        }
+        if (is_string($model)) {
+            $model = new $model;
+        }
+
+        if ($connection !== null) {
+            $model = clone $model;
+            $model->setConnection($connection);
+        }
+        $table = $this->tables->resolve($model->getConnection(), $model->getTable());
+        if ($table === null) {
+            return false;
+        }
+        $key = PrimaryKeyMetadata::fromKeyType($model->getKeyName(), $model->getKeyType());
+        if ($key->family !== PrimaryKeyMetadata::INTEGER) {
+            return $this->invalidator->invalidateTables([$table]);
+        }
+
+        $tokens = [];
+        foreach ($ids as $id) {
+            $token = $key->token($id);
+            if ($token === null) {
+                return $this->invalidator->invalidateTables([$table]);
+            }
+            $tokens[$token] = true;
+            if (count($tokens) > $this->config->maxPreciseInvalidationKeys) {
+                return $this->invalidator->invalidateTables([$table]);
+            }
+        }
+
+        return $this->invalidator->invalidateTables([$table], array_keys($tokens));
     }
 
-    public function currentVersion(string $modelClass, ?string $connection = null): int
+    public function invalidateTable(string $connection, string $table): bool
     {
-        return $this->versions->currentVersion($modelClass, $this->modelSpaces($modelClass)[0], $connection);
+        return $this->invalidate($table, $connection);
     }
 
-    public function currentTableVersion(string $connectionName, string $table): int
+    /** @param list<string> $tables */
+    public function invalidateTables(string $connection, array $tables): bool
     {
-        return $this->versions->currentTableVersion($connectionName, $table);
+        return $this->invalidate($tables, $connection);
+    }
+
+    private function invalidationIdentity(mixed $target, ?string $connection): ?TableIdentity
+    {
+        if (is_string($target) && is_a($target, Model::class, true)) {
+            $target = new $target;
+        }
+
+        if ($target instanceof Model) {
+            if ($connection !== null) {
+                $target = clone $target;
+                $target->setConnection($connection);
+            }
+
+            return $this->tables->resolve($target->getConnection(), $target->getTable());
+        }
+
+        if (!is_string($target)) {
+            throw new \InvalidArgumentException(
+                'invalidate() expects Eloquent models, model class names, or table names.',
+            );
+        }
+
+        return $this->tables->resolve(DB::connection($connection), $target);
+    }
+
+    public function flushTag(string $tag): bool
+    {
+        $hash = $this->identity->tagHash($tag);
+
+        return $this->increment($this->keys->tagVersion($hash));
+    }
+
+    public function flushAll(): bool
+    {
+        $this->runtime->forgetEpoch();
+
+        return $this->increment($this->keys->epoch(), force: true);
+    }
+
+    public function withoutCache(callable $callback): mixed
+    {
+        return $this->runtime->withoutCache($callback);
+    }
+
+    public function disableCache(): bool
+    {
+        if (!$this->config->enabled) {
+            return false;
+        }
+
+        try {
+            $this->store->setRawForever($this->keys->disabled(), '1');
+            $this->runtime->forgetEpoch();
+
+            return true;
+        } catch (\Throwable $exception) {
+            $this->runtime->fail($exception);
+
+            return false;
+        }
+    }
+
+    public function enableCache(): ?int
+    {
+        if (!$this->config->enabled) {
+            return null;
+        }
+
+        $this->runtime->forgetEpoch();
+
+        try {
+            return $this->store->enableCache(
+                $this->keys->epoch(),
+                $this->keys->disabled(),
+            );
+        } catch (\Throwable $exception) {
+            $this->runtime->fail($exception);
+
+            return null;
+        }
+    }
+
+    public function cacheDisabled(): bool
+    {
+        if (!$this->config->enabled) {
+            return false;
+        }
+
+        try {
+            return $this->store->getRaw($this->keys->disabled()) !== null;
+        } catch (\Throwable $exception) {
+            $this->runtime->fail($exception);
+
+            return false;
+        }
+    }
+
+    private function increment(string $key, bool $force = false): bool
+    {
+        if (!$force && !$this->config->enabled) {
+            return false;
+        }
+
+        try {
+            $this->store->increment($key);
+
+            return true;
+        } catch (\Throwable $exception) {
+            $this->runtime->fail($exception);
+
+            return false;
+        }
     }
 }

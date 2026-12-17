@@ -1,9 +1,11 @@
 vendor/
-benchmark/
+/benchmark/
 composer.lock
+package-lock.json
 .phpunit.result.cache
 .phpunit.cache/
-tests/Benchmark/
-tests/Concerns/
+tests/Benchmark/*
+tests/Performance/
 docs
 .worktrees/
+.DS_Store
